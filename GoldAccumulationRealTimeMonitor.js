@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         黄金积存金实时监测- 价格提醒版
 // @namespace    https://github.com/zhou2533/GoldAccumulationRealTimeMonitor
-// @version      2.1.0
+// @version      2.2.0
 // @description  实时监测9家银行积存金及国际金价，支持持仓管理、盈亏计算、自定义价格提醒（桌面通知）
 // @author       zhou2533
 // @match        https://www.baidu.com/*
@@ -13,6 +13,8 @@
 // @grant        GM_notification
 // @connect      jin.20021002.xyz
 // @connect      m.cmbchina.com
+// @connect      api.jdjygold.com
+// @connect      www.zhengmeili.asia
 // @license      MIT
 // ==/UserScript==
 
@@ -25,29 +27,30 @@
   const CONFIG = {
     apiBase: 'https://jin.20021002.xyz/api.php',
     banks: [
-      { key: 'ms', name: '民生银行', icon: '🏦', logo: 'https://www.cmbc.com.cn/favicon.ico' },
-      { key: 'zs', name: '浙商银行', icon: '🏦', logo: 'http://www.czbank.com/cn/images/favicon.ico' },
-      { key: 'cib', name: '兴业银行', icon: '🏦', logo: 'https://www.cib.com.cn/favicon.ico' },
-      { key: 'icbc', name: '工商银行', icon: '🏦', logo: 'https://www.icbc.com.cn/favicon.ico' },
-      { key: 'cmb', name: '招商银行', icon: '🏦', logo: 'https://www.cmbchina.com/cmb.ico' },
-      { key: 'cgb', name: '广发银行', icon: '🏦', logo: 'https://www.cgbchina.com.cn/favicon.ico' },
-      { key: 'abc', name: '农业银行', icon: '🏦', logo: 'https://www.abchina.com/favicon.ico' },
-      { key: 'ccb', name: '建设银行', icon: '🏦', logo: 'https://www.ccb.com/favicon.ico' },
-      { key: 'boc', name: '中国银行', icon: '🏦', logo: 'https://www.boc.cn/favicon.ico' },
+      { key: 'ms', name: '民生银行', icon: '🏦', logo: 'https://www.cmbc.com.cn/favicon.ico', source: 'jd', code: 'CMBC-JCJ' },
+      { key: 'zs', name: '浙商银行', icon: '🏦', logo: 'http://www.czbank.com/cn/images/favicon.ico', source: 'jd', code: 'CZB-JCJ' },
+      { key: 'cib', name: '兴业银行', icon: '🏦', logo: 'https://www.cib.com.cn/favicon.ico', source: 'jd', code: 'CIB-JCJ0' },
+      { key: 'icbc', name: '工商银行', icon: '🏦', logo: 'https://www.icbc.com.cn/favicon.ico', source: 'jd', code: 'ICBC-JCJ' },
+      { key: 'cmb', name: '招商银行', icon: '🏦', logo: 'https://www.cmbchina.com/cmb.ico', source: 'cmb' },
+      { key: 'cgb', name: '广发银行', icon: '🏦', logo: 'https://www.cgbchina.com.cn/favicon.ico', source: 'jd', code: 'CGB-JCJ0' },
+      { key: 'citic', name: '中信银行', icon: '🏦', logo: 'https://storage.jd.com/payment-assets/sdk/bank/CITIC.png', source: 'jd', code: 'CNCB-JCJ' },
+      { key: 'ccb', name: '建设银行', icon: '🏦', logo: 'https://www.ccb.com/favicon.ico', source: 'huimiao', code: 'CCB' },
+      { key: 'boc', name: '中国银行', icon: '🏦', logo: 'https://www.boc.cn/favicon.ico', source: 'huimiao', code: 'BOC' },
     ],
     ticker: [
       { key: 'jd', name: '京东24h金', icon: '🟡', logo: 'https://www.jd.com/favicon.ico' },
       { key: 'gj', name: '伦敦金', icon: '🌐', currency: '$' },
     ],
-    defaultRefresh: 30,
-    minRefresh: 10,
+    defaultRefresh: 60,
+    minRefresh: 60,
     maxRefresh: 300,
     alertCooldown: 300000,
+    huimiaoGap: 10000,
   }
 
   const STATE = {
     prices: {},
-    refreshInterval: GM_getValue('refreshInterval', CONFIG.defaultRefresh),
+    refreshInterval: Math.max(CONFIG.minRefresh, GM_getValue('refreshInterval', CONFIG.defaultRefresh)),
     cycleSeconds: GM_getValue('cycleSeconds', 10),
     hidden: GM_getValue('hidden', false),
     theme: GM_getValue('theme', 'dark'),
@@ -55,12 +58,15 @@
     alerts: loadAlerts(),
     loading: true,
     failCount: 0,
+    failedItems: [],
     timerId: null,
     initialized: false,
     pos: loadPosition(),
     toggleIdx: 0,
     toggleTimer: null,
     toggleBankKeys: [],
+    lastHuimiaoAt: 0,
+    fetching: false,
   }
 
   function loadAlerts() {
@@ -80,22 +86,24 @@
     GM_setValue('panelPos', data)
   }
   function loadHoldings() {
-    try {
-      return GM_getValue('holdings', { ms:{g:0,c:0}, zs:{g:0,c:0}, cib:{g:0,c:0}, icbc:{g:0,c:0}, cmb:{g:0,c:0}, cgb:{g:0,c:0}, abc:{g:0,c:0}, ccb:{g:0,c:0}, boc:{g:0,c:0} })
-    } catch { return { ms:{g:0,c:0}, zs:{g:0,c:0}, cib:{g:0,c:0}, icbc:{g:0,c:0}, cmb:{g:0,c:0}, cgb:{g:0,c:0}, abc:{g:0,c:0}, ccb:{g:0,c:0}, boc:{g:0,c:0} } }
+    const defaults = { ms:{g:0,c:0}, zs:{g:0,c:0}, cib:{g:0,c:0}, icbc:{g:0,c:0}, cmb:{g:0,c:0}, cgb:{g:0,c:0}, citic:{g:0,c:0}, ccb:{g:0,c:0}, boc:{g:0,c:0} }
+    try { return { ...defaults, ...(GM_getValue('holdings', {}) || {}) } } catch { return defaults }
   }
   function saveHoldings() { GM_setValue('holdings', STATE.holdings) }
   function getHolding(key) { const h = STATE.holdings[key]; return h ? { g: h.g||0, c: h.c||0 } : { g:0, c:0 } }
 
   function calcPortfolio(bankKey) {
     const price = STATE.prices[bankKey], holding = getHolding(bankKey)
-    const current = price ? price.price : 0, change = price ? price.change : 0
+    const available = !!(price && Number.isFinite(price.price))
+    const current = available ? price.price : 0, change = available ? (price.change || 0) : 0
     const grams = holding.g, costPrice = holding.c
     const marketValue = current * grams, totalCost = costPrice * grams
     const profit = marketValue - totalCost
     const profitPct = totalCost > 0 ? ((current - costPrice) / costPrice) * 100 : 0
     const dailyProfit = change * grams
-    return { current, change, changePct: price?.change_pct||0, grams, costPrice, marketValue, totalCost, profit, profitPct, dailyProfit }
+    const failed = STATE.failedItems.find(f => f.key === bankKey)
+    const unavailableReason = available ? '' : (failed ? (failed.unsupported ? '接口暂不支持该银行，暂无法获取价格' : (failed.msg || '数据获取失败')) : '暂无价格数据')
+    return { available, unavailableReason, current, change, changePct: available ? (price.change_pct || 0) : 0, grams, costPrice, marketValue, totalCost, profit, profitPct, dailyProfit }
   }
 
   /* ============================================================
@@ -185,13 +193,54 @@
       })
     })
   }
-  function fetchPrice(type) {
-    if (type === 'cmb') return fetchWithRetry(fetchCMBPrice, 1, 2000)
+  function fetchPrice(item) {
+    if (item.source === 'cmb') return fetchWithRetry(fetchCMBPrice, 1, 2000)
+    if (item.source === 'jd') return fetchWithRetry(() => fetchJDGoldPrice(item.code), 1, 2000)
+    if (item.source === 'huimiao') return fetchWithRetry(() => fetchHuimiaoPrice(item.code), 1, 2000)
+    return fetchWithRetry(() => fetchBasePrice(item.key), 1, 2000)
+  }
+  function fetchBasePrice(type) {
     return new Promise((resolve, reject) => {
       GM_xmlhttpRequest({ method:'GET', url:`${CONFIG.apiBase}?type=${type}`, timeout:10000,
         onload(r) { try { const d=JSON.parse(r.responseText); d.code===200?resolve(d.data):reject(new Error(d.msg)) } catch(e){reject(e)} },
         onerror: reject
       })
+    })
+  }
+  function fetchJDGoldPrice(code) {
+    return new Promise((resolve, reject) => {
+      GM_xmlhttpRequest({ method:'GET', url:`https://api.jdjygold.com/gw2/generic/produTools/h5/m/getGoldPrice?goldCode=${code}`, timeout:10000,
+        onload(r) {
+          try {
+            const d=JSON.parse(r.responseText), x=d.resultData?.data
+            if(!x || !Number.isFinite(x.lastPrice) || x.lastPrice<=0) throw new Error('京东接口无有效价格')
+            resolve({ source:'JD', name:x.name||code, symbol:code, currency:'¥', price:x.lastPrice,
+              change:Number.isFinite(x.raise)?x.raise:0,
+              change_pct:Number.isFinite(x.raisePercent)?Math.round(x.raisePercent*10000)/100:0,
+              prev_close:Number.isFinite(x.preClose)?x.preClose:0, update_time:'--', cached:false })
+          } catch(e){reject(e)}
+        }, onerror: reject
+      })
+    })
+  }
+  function fetchHuimiaoPrice(code) {
+    return new Promise((resolve, reject) => {
+      const send = () => {
+        STATE.lastHuimiaoAt = Date.now()
+        GM_xmlhttpRequest({ method:'GET', url:`https://www.zhengmeili.asia/ec/skill/gateway?type=rates_latest&currency_type=Gold&bank_type=${code}`, timeout:15000,
+          onload(r) {
+            try {
+              const d=JSON.parse(r.responseText)
+              if(!d.success || !Number.isFinite(d.sale_value) || d.sale_value<=0) throw new Error(d.error||'汇喵接口无有效价格')
+              resolve({ source:'汇喵', name:code, symbol:code, currency:'¥', price:d.sale_value, change:0,
+                change_pct:0, prev_close:d.purchase_value||0, update_time:'--', cached:false })
+            } catch(e){reject(e)}
+          }, onerror: reject
+        })
+      }
+      const gap = Date.now() - STATE.lastHuimiaoAt
+      if (STATE.lastHuimiaoAt && gap < CONFIG.huimiaoGap) setTimeout(send, CONFIG.huimiaoGap - gap)
+      else send()
     })
   }
   function fetchCMBPrice() {
@@ -214,19 +263,29 @@
   }
 
   async function refreshAllPrices() {
-    const keys = [...CONFIG.banks.map(b=>b.key), ...CONFIG.ticker.map(b=>b.key)]
-    let fails = 0
-    for (const k of keys) {
+    if (STATE.fetching) return
+    STATE.fetching = true
+    const allItems = [...CONFIG.banks, ...CONFIG.ticker]
+    const failed = []
+    try {
+    for (const item of allItems) {
+      const k = item.key
       try {
-        const data = await fetchPrice(k)
+        const data = await fetchPrice(item)
+        if (!data || !Number.isFinite(data.price)) throw new Error('价格数据无效')
         data.cached = false
         STATE.prices[k] = data
-      } catch {
-        fails++
+      } catch (e) {
+        const msg = (e && e.message) || '请求失败'
+        failed.push({ key: k, name: item.name || k, msg, unsupported: /Unknown bank type/i.test(msg) })
         if (STATE.prices[k]) STATE.prices[k] = { ...STATE.prices[k], cached: true }
       }
     }
-    STATE.failCount = fails
+    } finally {
+      STATE.fetching = false
+    }
+    STATE.failCount = failed.length
+    STATE.failedItems = failed
     STATE.loading = false
     checkPriceAlerts()
     render()
@@ -312,25 +371,31 @@
     if (held.length === 0) return null
     let totalMarket=0, totalCost=0, totalDaily=0
     const rows = createEl('div',{class:'gm-pf-section'})
-    held.forEach(b => { const pf=calcPortfolio(b.key); totalMarket+=pf.marketValue; totalCost+=pf.totalCost; totalDaily+=pf.dailyProfit })
+    const unavailableCount = held.filter(b => !calcPortfolio(b.key).available).length
+    const warnText = unavailableCount ? ' · ' + unavailableCount + '项数据不可用' : ''
+    held.forEach(b => { const pf=calcPortfolio(b.key); if(!pf.available) return; totalMarket+=pf.marketValue; totalCost+=pf.totalCost; totalDaily+=pf.dailyProfit })
     const totalProfit=totalMarket-totalCost, totalPct=totalCost>0?(totalProfit/totalCost)*100:0
     const pColor=totalProfit>=0?'#e74c3c':'#2ecc71', dColor=totalDaily>=0?'#e74c3c':'#2ecc71'
     const totalDailyPct=totalMarket-totalDaily>0?(totalDaily/(totalMarket-totalDaily))*100:0
 
     const summ = createEl('div',{class:'gm-pf-summary'})
-    summ.innerHTML = `<div class="gm-pf-summary-title">持仓汇总</div><div class="gm-pf-summary-grid"><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">市值</div><div class="gm-pf-cell-val">¥${totalMarket.toFixed(2)}</div></div><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">日盈亏</div><div class="gm-pf-cell-val" style="color:${dColor}">${totalDaily>=0?'+':''}¥${totalDaily.toFixed(2)}</div></div><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">日收益率</div><div class="gm-pf-cell-val" style="color:${dColor}">${totalDailyPct>=0?'+':''}${totalDailyPct.toFixed(2)}%</div></div><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">成本</div><div class="gm-pf-cell-val">¥${totalCost.toFixed(2)}</div></div><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">总收益</div><div class="gm-pf-cell-val" style="color:${pColor}">${totalProfit>=0?'+':''}¥${totalProfit.toFixed(2)}</div></div><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">总收益率</div><div class="gm-pf-cell-val" style="color:${pColor}">${totalPct>=0?'+':''}${totalPct.toFixed(2)}%</div></div></div>`
+    summ.innerHTML = `<div class="gm-pf-summary-title">持仓汇总<span class="gm-pf-summary-warn">${warnText}</span></div><div class="gm-pf-summary-grid"><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">市值</div><div class="gm-pf-cell-val">¥${totalMarket.toFixed(2)}</div></div><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">日盈亏</div><div class="gm-pf-cell-val" style="color:${dColor}">${totalDaily>=0?'+':''}¥${totalDaily.toFixed(2)}</div></div><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">日收益率</div><div class="gm-pf-cell-val" style="color:${dColor}">${totalDailyPct>=0?'+':''}${totalDailyPct.toFixed(2)}%</div></div><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">成本</div><div class="gm-pf-cell-val">¥${totalCost.toFixed(2)}</div></div><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">总收益</div><div class="gm-pf-cell-val" style="color:${pColor}">${totalProfit>=0?'+':''}¥${totalProfit.toFixed(2)}</div></div><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">总收益率</div><div class="gm-pf-cell-val" style="color:${pColor}">${totalPct>=0?'+':''}${totalPct.toFixed(2)}%</div></div></div>`
     rows.appendChild(summ)
 
     held.forEach(b => {
-      const pf=calcPortfolio(b.key), data=STATE.prices[b.key], up=data&&data.change>=0
-      const color=data?(up?'#f87171':'#34d399'):'#6b7280'
+      const pf=calcPortfolio(b.key), data=pf.available?STATE.prices[b.key]:null, up=data&&data.change>=0
+      const color=pf.available?(up?'#f87171':'#34d399'):'#6b7280'
       const card=createEl('div',{class:'gm-pf-card'})
       const hdr=createEl('div',{class:'gm-pf-card-header'})
       hdr.innerHTML=`<span class="gm-pf-card-name">${logoHTML(b)} ${b.name}</span><span class="gm-pf-card-hold">${pf.grams.toFixed(2)}g</span>`
       card.appendChild(hdr)
+      if(!pf.available){
+        card.appendChild(createEl('div',{class:'gm-pf-unavailable'},[pf.unavailableReason]))
+        rows.appendChild(card); return
+      }
       const profitColor=pf.profit>=0?'#f87171':'#34d399', dailyColor=pf.dailyProfit>=0?'#f87171':'#34d399'
       const grid=createEl('div',{class:'gm-pf-card-grid3'})
-      const arrow=data?(up?'▲':'▼'):''
+      const arrow=up?'▲':'▼'
       grid.innerHTML=`<div class="gm-pf-cell"><div class="gm-pf-cell-lbl">当前价</div><div class="gm-pf-cell-val" style="color:${color}">${arrow} ¥${pf.current.toFixed(2)}</div></div><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">市值</div><div class="gm-pf-cell-val">¥${pf.marketValue.toFixed(2)}</div></div><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">日盈亏</div><div class="gm-pf-cell-val" style="color:${dailyColor}">${pf.dailyProfit>=0?'+':''}¥${pf.dailyProfit.toFixed(2)}</div></div><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">成本价</div><div class="gm-pf-cell-val">${pf.costPrice>0?'¥'+pf.costPrice.toFixed(2):'--'}</div></div><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">成本</div><div class="gm-pf-cell-val">¥${pf.totalCost.toFixed(2)}</div></div><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">总盈亏</div><div class="gm-pf-cell-val" style="color:${profitColor}">${pf.profit>=0?'+':''}¥${pf.profit.toFixed(2)}</div></div>`
       card.appendChild(grid); rows.appendChild(card)
     })
@@ -346,7 +411,15 @@
     const footer=container.querySelector('.gm-footer')
     if(footer){
       const now=new Date(), timeStr=now.toLocaleString('zh-CN',{hour12:false})
-      footer.querySelector('.gm-status').textContent = STATE.loading ? '正在获取数据...' : `上次更新: ${timeStr} · 每${STATE.refreshInterval}s刷新${STATE.failCount>0?' · ⚠'+STATE.failCount+'项':''}`
+      const statusEl = footer.querySelector('.gm-status')
+      if (STATE.loading) {
+        statusEl.textContent = '正在获取数据...'
+        statusEl.title = ''
+      } else {
+        const failedNames = STATE.failedItems.map(f => f.name)
+        statusEl.textContent = `上次更新: ${timeStr} · 每${STATE.refreshInterval}s刷新${failedNames.length ? ' · ⚠' + failedNames.length + '项' : ''}`
+        statusEl.title = failedNames.length ? '数据获取失败: ' + failedNames.join('、') : ''
+      }
     }
   }
 
@@ -429,7 +502,7 @@
   function hidePanel(saveState=true){STATE.hidden=true;if(saveState)GM_setValue('hidden',true);const root=document.getElementById('gm-root');if(root)root.style.display='none';const btn=document.getElementById('gm-toggle-btn');if(btn)btn.style.display='flex';refreshToggleBanks();STATE.toggleIdx=0;updateToggleDisplay();startToggleCycle()}
   function showPanel(){STATE.hidden=false;GM_setValue('hidden',false);const root=document.getElementById('gm-root');if(root)root.style.display='block';const btn=document.getElementById('gm-toggle-btn');if(btn)btn.style.display='none';stopToggleCycle();render()}
   function togglePanel(){const root=document.getElementById('gm-root');if(root&&root.style.display!=='none')hidePanel();else showPanel()}
-  function refreshToggleBanks(){const held=getHeldBankKeys().map(b=>b.key);STATE.toggleBankKeys=['jd','gj',...held];if(STATE.toggleBankKeys.length===3)STATE.toggleBankKeys=['jd','gj','ms','zs','cib','icbc','cmb','cgb','abc','ccb','boc'];STATE.toggleIdx=Math.min(STATE.toggleIdx,STATE.toggleBankKeys.length-1)}
+  function refreshToggleBanks(){const held=getHeldBankKeys().map(b=>b.key);STATE.toggleBankKeys=['jd','gj',...held];if(STATE.toggleBankKeys.length===3)STATE.toggleBankKeys=['jd','gj',...CONFIG.banks.map(b=>b.key)];STATE.toggleIdx=Math.min(STATE.toggleIdx,STATE.toggleBankKeys.length-1)}
   function startToggleCycle(){stopToggleCycle();if(STATE.toggleBankKeys.length<=1)return;STATE.toggleTimer=setInterval(()=>{STATE.toggleIdx=(STATE.toggleIdx+1)%STATE.toggleBankKeys.length;updateToggleDisplay()},STATE.cycleSeconds*1000)}
   function stopToggleCycle(){if(STATE.toggleTimer){clearInterval(STATE.toggleTimer);STATE.toggleTimer=null}}
   function updateToggleDisplay(){
@@ -719,6 +792,8 @@
     .gm-pf-card-header{display:flex;justify-content:space-between;align-items:center;font-size:13px;font-weight:700;color:var(--gm-text-1)}
     .gm-pf-card-name{display:flex;align-items:center;gap:6px}
     .gm-pf-card-hold{font-size:10px;padding:2px 10px;border-radius:20px;background:var(--gm-accent-bg);color:var(--gm-accent);font-weight:600;letter-spacing:.2px}
+    .gm-pf-unavailable{padding:14px 0 6px;text-align:center;font-size:11px;color:var(--gm-text-3);line-height:1.5}
+    .gm-pf-summary-warn{color:var(--gm-accent);font-weight:500;font-size:11px;margin-left:4px}
     .gm-pf-card-grid3{display:grid;grid-template-columns:1fr 1fr 1fr;gap:0 4px;margin:8px 0 0}
     .gm-pf-card-grid3 .gm-pf-cell{text-align:center}
     .gm-pf-card-grid3 .gm-pf-cell-lbl{font-size:9px;color:var(--gm-text-3);letter-spacing:.3px;margin-bottom:1px}
