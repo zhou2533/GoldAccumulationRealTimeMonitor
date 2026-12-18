@@ -24,6 +24,8 @@
   /* ============================================================
      Config & State
   ============================================================ */
+  const MS_PER_MINUTE = 60000
+
   const CONFIG = {
     apiBase: 'https://jin.20021002.xyz/api.php',
     banks: [
@@ -44,14 +46,27 @@
     defaultRefresh: 60,
     minRefresh: 60,
     maxRefresh: 300,
-    alertCooldown: 300000,
+    msPerMinute: MS_PER_MINUTE,
+    alertCooldown: 5 * MS_PER_MINUTE,
     huimiaoGap: 10000,
+    requestTimeout: 10000,
+    huimiaoTimeout: 15000,
+    retryLimit: 1,
+    retryDelay: 2000,
+    toastDuration: 2800,
+    toastFadeDuration: 300,
+    notificationTimeout: 8000,
+    defaultCycleSeconds: 10,
+    minCycleSeconds: 3,
+    maxCycleSeconds: 60,
+    dragThreshold: 3,
+    maxGoldPrice: 10000,
   }
 
   const STATE = {
     prices: {},
     refreshInterval: Math.max(CONFIG.minRefresh, GM_getValue('refreshInterval', CONFIG.defaultRefresh)),
-    cycleSeconds: GM_getValue('cycleSeconds', 10),
+    cycleSeconds: GM_getValue('cycleSeconds', CONFIG.defaultCycleSeconds),
     hidden: GM_getValue('hidden', false),
     theme: GM_getValue('theme', 'dark'),
     holdings: loadHoldings(),
@@ -128,10 +143,11 @@
     t.textContent = text
     ;(parent || document.body).appendChild(t)
     requestAnimationFrame(() => t.classList.add('gm-toast-in'))
-    setTimeout(() => { t.classList.remove('gm-toast-in'); setTimeout(() => t.remove(), 300) }, 2800)
+    setTimeout(() => { t.classList.remove('gm-toast-in'); setTimeout(() => t.remove(), CONFIG.toastFadeDuration) }, CONFIG.toastDuration)
   }
 
   function createCustomSelect(items, opts={}) {
+    const signal = opts.signal
     const wrap = createEl('div', { class: 'gm-custom-select' })
     const trigger = createEl('div', { class: 'gm-cs-trigger' })
     const dropdown = createEl('div', { class: 'gm-cs-dropdown' })
@@ -174,7 +190,7 @@
       dropdown.classList.toggle('open')
       trigger.classList.toggle('active')
     })
-    document.addEventListener('click', (e) => { if (!wrap.contains(e.target)) { dropdown.classList.remove('open'); trigger.classList.remove('active') } })
+    document.addEventListener('click', (e) => { if (!wrap.contains(e.target)) { dropdown.classList.remove('open'); trigger.classList.remove('active') } }, { signal })
 
     Object.defineProperty(wrap, 'value', { get: () => selectedValue, set: v => { selectedValue = v; renderTrigger() } })
     return wrap
@@ -183,7 +199,7 @@
   /* ============================================================
      API
   ============================================================ */
-  function fetchWithRetry(fn, retries=1, delay=2000) {
+  function fetchWithRetry(fn, retries=CONFIG.retryLimit, delay=CONFIG.retryDelay) {
     return fn().catch(err => {
       if (retries <= 0) throw err
       return new Promise((resolve, reject) => {
@@ -194,14 +210,14 @@
     })
   }
   function fetchPrice(item) {
-    if (item.source === 'cmb') return fetchWithRetry(fetchCMBPrice, 1, 2000)
-    if (item.source === 'jd') return fetchWithRetry(() => fetchJDGoldPrice(item.code), 1, 2000)
-    if (item.source === 'huimiao') return fetchWithRetry(() => fetchHuimiaoPrice(item.code), 1, 2000)
-    return fetchWithRetry(() => fetchBasePrice(item.key), 1, 2000)
+    if (item.source === 'cmb') return fetchWithRetry(fetchCMBPrice)
+    if (item.source === 'jd') return fetchWithRetry(() => fetchJDGoldPrice(item.code))
+    if (item.source === 'huimiao') return fetchWithRetry(() => fetchHuimiaoPrice(item.code))
+    return fetchWithRetry(() => fetchBasePrice(item.key))
   }
   function fetchBasePrice(type) {
     return new Promise((resolve, reject) => {
-      GM_xmlhttpRequest({ method:'GET', url:`${CONFIG.apiBase}?type=${type}`, timeout:10000,
+      GM_xmlhttpRequest({ method:'GET', url:`${CONFIG.apiBase}?type=${type}`, timeout:CONFIG.requestTimeout,
         onload(r) { try { const d=JSON.parse(r.responseText); d.code===200?resolve(d.data):reject(new Error(d.msg)) } catch(e){reject(e)} },
         onerror: reject
       })
@@ -209,7 +225,7 @@
   }
   function fetchJDGoldPrice(code) {
     return new Promise((resolve, reject) => {
-      GM_xmlhttpRequest({ method:'GET', url:`https://api.jdjygold.com/gw2/generic/produTools/h5/m/getGoldPrice?goldCode=${code}`, timeout:10000,
+      GM_xmlhttpRequest({ method:'GET', url:`https://api.jdjygold.com/gw2/generic/produTools/h5/m/getGoldPrice?goldCode=${code}`, timeout:CONFIG.requestTimeout,
         onload(r) {
           try {
             const d=JSON.parse(r.responseText), x=d.resultData?.data
@@ -217,7 +233,7 @@
             resolve({ source:'JD', name:x.name||code, symbol:code, currency:'¥', price:x.lastPrice,
               change:Number.isFinite(x.raise)?x.raise:0,
               change_pct:Number.isFinite(x.raisePercent)?Math.round(x.raisePercent*10000)/100:0,
-              prev_close:Number.isFinite(x.preClose)?x.preClose:0, update_time:'--', cached:false })
+              prev_close:Number.isFinite(x.preClose)?x.preClose:0, update_time:x.tradeDateTime||x.updateTime||'--', cached:false })
           } catch(e){reject(e)}
         }, onerror: reject
       })
@@ -227,7 +243,7 @@
     return new Promise((resolve, reject) => {
       const send = () => {
         STATE.lastHuimiaoAt = Date.now()
-        GM_xmlhttpRequest({ method:'GET', url:`https://www.zhengmeili.asia/ec/skill/gateway?type=rates_latest&currency_type=Gold&bank_type=${code}`, timeout:15000,
+        GM_xmlhttpRequest({ method:'GET', url:`https://www.zhengmeili.asia/ec/skill/gateway?type=rates_latest&currency_type=Gold&bank_type=${code}`, timeout:CONFIG.huimiaoTimeout,
           onload(r) {
             try {
               const d=JSON.parse(r.responseText)
@@ -244,20 +260,23 @@
       else send()
     })
   }
+  function parseCmbQuote(payload) {
+    const au = (payload?.body?.data || []).find(i => i.variety === 'Au99.99')
+    if (!au) throw new Error('No Au99.99')
+    if (au.upDown == null || au.upDown === '') throw new Error('招商涨跌数据缺失')
+    const p = Number(au.curPrice), ch = Number(au.upDown)
+    if (!Number.isFinite(p) || p <= 0 || p > CONFIG.maxGoldPrice) throw new Error('招商价格异常')
+    if (!Number.isFinite(ch) || Math.abs(ch) >= p) throw new Error('招商涨跌数据异常')
+    const pct = Math.round((ch / (p - ch)) * 10000) / 100
+    if (!Number.isFinite(pct)) throw new Error('招商涨跌幅异常')
+    return { source:'CMB', name:'招商银行', symbol:'CMB', currency:'¥', price:p, change:ch,
+      change_pct:pct, prev_close:p-ch, update_time:payload.body?.time || '--', cached:false }
+  }
   function fetchCMBPrice() {
     return new Promise((resolve, reject) => {
-      GM_xmlhttpRequest({ method:'GET', url:'https://m.cmbchina.com/api/rate/gold', headers:{'User-Agent':'Mozilla/5.0'}, timeout:10000,
+      GM_xmlhttpRequest({ method:'GET', url:'https://m.cmbchina.com/api/rate/gold', headers:{'User-Agent':'Mozilla/5.0'}, timeout:CONFIG.requestTimeout,
         onload(r) {
-          try {
-            const d=JSON.parse(r.responseText), items=d.body?.data||[]
-            const au=items.find(i=>i.variety==='Au99.99')
-            if(au&&au.curPrice!=='0'){
-              const p=parseFloat(au.curPrice), ch=parseFloat(au.upDown)
-              resolve({ source:'CMB', name:'招商银行', symbol:'CMB', currency:'¥', price:p, change:ch,
-                change_pct: p>0?Math.round((ch/(p-ch))*10000)/100:0, prev_close:p-ch,
-                update_time:d.body.time?d.body.time.slice(-8,-3):'--', cached:false })
-            } else reject(new Error('No Au99.99'))
-          } catch(e){reject(e)}
+          try { resolve(parseCmbQuote(JSON.parse(r.responseText))) } catch(e){ reject(e) }
         }, onerror: reject
       })
     })
@@ -327,7 +346,7 @@
       title: `${dir} ${name}`,
       text: `当前价: ${prefix}${data.price.toFixed(2)}\n目标价: ${prefix}${alert.price.toFixed(2)}\n涨跌幅: ${Number.isFinite(data.change) ? (data.change >= 0 ? '+' : '') + data.change.toFixed(2) : '--'}`,
       image: item?.logo || undefined,
-      timeout: 8000,
+      timeout: CONFIG.notificationTimeout,
       onclick: () => { showPanel(); window.focus() }
     })
   }
@@ -338,6 +357,50 @@
   function fmtPrice(v, currency) { return v==null?'--': currency==='$'?`$${v.toFixed(2)}`:`¥${v.toFixed(2)}` }
   function shortName(name) { return name.slice(0, 2) }
   function logoHTML(b) { return b.logo ? `<img class="gm-bank-logo" src="${b.logo}" alt="" onerror="this.style.display='none'">` : (b.icon||'') }
+  function isToggleShortcut(e) {
+    return !!(e && e.altKey && !e.ctrlKey && !e.metaKey && e.key && e.key.toLowerCase() === 'g')
+  }
+  function clampToViewport(value, size, viewport) {
+    const max = Math.max(0, viewport - size)
+    return Math.max(0, Math.min(value, max))
+  }
+  function getChangeColor(change) {
+    if (!Number.isFinite(change)) return 'var(--gm-text-3)'
+    return change >= 0 ? 'var(--gm-up)' : 'var(--gm-down)'
+  }
+  function parseUpdateTime(value, now = Date.now()) {
+    if (value == null || value === '' || value === '--') return null
+    if (value instanceof Date) return Number.isFinite(value.getTime()) ? value.getTime() : null
+    if (typeof value === 'number') {
+      const ts = value > 0 && value < 1e12 ? value * 1000 : value
+      return Number.isFinite(ts) ? ts : null
+    }
+    const s = String(value).trim()
+    if (/^\d{10}$/.test(s)) return Number(s) * 1000
+    if (/^\d{13}$/.test(s)) return Number(s)
+    if (/^\d{16}$/.test(s)) return Number(s) / 1000
+    const timeOnly = s.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/)
+    if (timeOnly) {
+      const d = new Date(now)
+      d.setHours(Number(timeOnly[1]), Number(timeOnly[2]), Number(timeOnly[3] || 0), 0)
+      return d.getTime()
+    }
+    const direct = new Date(s)
+    if (Number.isFinite(direct.getTime())) return direct.getTime()
+    const normalized = new Date(s.replace(' ', 'T'))
+    return Number.isFinite(normalized.getTime()) ? normalized.getTime() : null
+  }
+  function formatUpdateTime(value, now = Date.now()) {
+    const ts = parseUpdateTime(value, now)
+    if (ts == null) return '--'
+    return new Date(ts).toLocaleString('zh-CN', { hour12:false, month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', second:'2-digit' })
+  }
+  function latestQuoteTime() {
+    const times = Object.values(STATE.prices)
+      .map(p => parseUpdateTime(p && p.update_time))
+      .filter(ts => ts != null)
+    return times.length ? Math.max(...times) : null
+  }
 
   /* ============================================================
      Render
@@ -358,7 +421,7 @@
     const renderItems = (container) => {
       items.forEach(item => {
         const d=item.data, hasChg=d&&Number.isFinite(d.change), up=hasChg&&d.change>=0
-        const color=d?(hasChg?(up?'#e74c3c':'#2ecc71'):'#999'):'#999'
+        const color=getChangeColor(hasChg ? d.change : null)
         const el = createEl('div',{class:'gm-ticker-item'})
         el.innerHTML = `<span class="gm-ticker-icon">${logoHTML(item)}</span><span class="gm-ticker-name">${item.name}</span><span class="gm-ticker-price" style="color:${color}">${d?fmtPrice(d.price,item.currency):'--'}</span><span class="gm-ticker-arrow" style="color:${color}">${hasChg?(up?'▲':'▼'):''}</span>`
         container.appendChild(el)
@@ -378,7 +441,7 @@
     const warnText = unavailableCount ? ' · ' + unavailableCount + '项数据不可用' : ''
     held.forEach(b => { const pf=calcPortfolio(b.key); if(!pf.available) return; totalMarket+=pf.marketValue; totalCost+=pf.totalCost; totalDaily+=pf.dailyProfit||0 })
     const totalProfit=totalMarket-totalCost, totalPct=totalCost>0?(totalProfit/totalCost)*100:0
-    const pColor=totalProfit>=0?'#e74c3c':'#2ecc71', dColor=totalDaily>=0?'#e74c3c':'#2ecc71'
+    const pColor=getChangeColor(totalProfit), dColor=getChangeColor(noChangeCount ? null : totalDaily)
     const totalDailyPct=totalMarket-totalDaily>0?(totalDaily/(totalMarket-totalDaily))*100:0
     // 日盈亏仅统计有涨跌数据的持仓；若存在无涨跌数据的持仓，标注提示且不显示可能失真的汇总值
     const dailyValue = noChangeCount ? '--' : `${totalDaily>=0?'+':''}¥${totalDaily.toFixed(2)}`
@@ -390,7 +453,7 @@
 
     held.forEach(b => {
       const pf=calcPortfolio(b.key), data=pf.available?STATE.prices[b.key]:null, up=pf.hasChange&&data.change>=0
-      const color=pf.available?(pf.hasChange?(up?'#f87171':'#34d399'):'#6b7280'):'#6b7280'
+      const color=getChangeColor(pf.hasChange ? pf.change : null)
       const card=createEl('div',{class:'gm-pf-card'})
       const hdr=createEl('div',{class:'gm-pf-card-header'})
       hdr.innerHTML=`<span class="gm-pf-card-name">${logoHTML(b)} ${b.name}</span><span class="gm-pf-card-hold">${pf.grams.toFixed(2)}g</span>`
@@ -399,7 +462,7 @@
         card.appendChild(createEl('div',{class:'gm-pf-unavailable'},[pf.unavailableReason]))
         rows.appendChild(card); return
       }
-      const profitColor=pf.profit>=0?'#f87171':'#34d399', dailyColor=pf.hasChange?(pf.dailyProfit>=0?'#f87171':'#34d399'):'#6b7280'
+      const profitColor=getChangeColor(pf.profit), dailyColor=getChangeColor(pf.hasChange ? pf.dailyProfit : null)
       const grid=createEl('div',{class:'gm-pf-card-grid3'})
       const arrow=pf.hasChange?(up?'▲':'▼'):''
       const dailyPfText=pf.hasChange?`${pf.dailyProfit>=0?'+':''}¥${pf.dailyProfit.toFixed(2)}`:'--'
@@ -412,9 +475,11 @@
   function render() {
     const container=document.getElementById('gm-container'); if(!container)return
     const content=container.querySelector('.gm-content'); if(!content)return
+    const scrollTop = content.scrollTop
     content.innerHTML=''
     content.appendChild(renderTickerBar())
     const pf=renderPortfolioSection(); if(pf) content.appendChild(pf)
+    content.scrollTop = scrollTop
     const footer=container.querySelector('.gm-footer')
     if(footer){
       const now=new Date(), timeStr=now.toLocaleString('zh-CN',{hour12:false})
@@ -424,8 +489,13 @@
         statusEl.title = ''
       } else {
         const failedNames = STATE.failedItems.map(f => f.name)
-        statusEl.textContent = `上次更新: ${timeStr} · 每${STATE.refreshInterval}s刷新${failedNames.length ? ' · ⚠' + failedNames.length + '项' : ''}`
-        statusEl.title = failedNames.length ? '数据获取失败: ' + failedNames.join('、') : ''
+        const quoteTs = latestQuoteTime(), quoteTime = quoteTs == null ? '' : formatUpdateTime(quoteTs)
+        const timeLabel = quoteTime ? `行情: ${quoteTime}` : `更新: ${timeStr}`
+        statusEl.textContent = `${timeLabel} · 每${STATE.refreshInterval}s刷新${failedNames.length ? ' · ⚠' + failedNames.length + '项' : ''}`
+        statusEl.title = [
+          quoteTime ? `本地刷新: ${timeStr}` : '',
+          failedNames.length ? '数据获取失败: ' + failedNames.join('、') : '',
+        ].filter(Boolean).join('\n')
       }
     }
   }
@@ -491,7 +561,7 @@
     handle.addEventListener('mousedown',(e)=>{
       if(e.target.closest('.gm-title-right')||e.target.closest('.gm-btn'))return
       dragged=false;x1=e.clientX;y1=e.clientY;const rect=el.getBoundingClientRect();x2=rect.left;y2=rect.top
-      const onMove=(ev)=>{ev.preventDefault();const dx=ev.clientX-x1,dy=ev.clientY-y1;if(Math.abs(dx)>3||Math.abs(dy)>3)dragged=true;el.style.left=x2+dx+'px';el.style.top=y2+dy+'px';el.style.right='auto';el.style.bottom='auto'}
+      const onMove=(ev)=>{ev.preventDefault();const dx=ev.clientX-x1,dy=ev.clientY-y1;if(Math.abs(dx)>CONFIG.dragThreshold||Math.abs(dy)>CONFIG.dragThreshold)dragged=true;const w=el.offsetWidth,h=el.offsetHeight;el.style.left=clampToViewport(x2+dx,w,window.innerWidth)+'px';el.style.top=clampToViewport(y2+dy,h,window.innerHeight)+'px';el.style.right='auto';el.style.bottom='auto'}
       const onUp=()=>{document.removeEventListener('mousemove',onMove);document.removeEventListener('mouseup',onUp);if(dragged)savePosition()}
       document.addEventListener('mousemove',onMove);document.addEventListener('mouseup',onUp)
     })
@@ -516,11 +586,11 @@
     const iconEl=btn.querySelector('.gm-toggle-icon'),nameEl=btn.querySelector('.gm-toggle-name'),valEl=btn.querySelector('.gm-toggle-value')
     if(!nameEl||!valEl)return
     const keys=STATE.toggleBankKeys
-    if(!keys||keys.length===0){const p=STATE.prices['ms']||STATE.prices['zs']||STATE.prices['cib'];if(iconEl)iconEl.textContent='💰';nameEl.textContent='金价';const color=p&&Number.isFinite(p.change)?(p.change>=0?'#f87171':'#34d399'):'#6b7280';valEl.textContent=p?`¥${p.price.toFixed(2)}`:'--';valEl.style.color=color;return}
+    if(!keys||keys.length===0){const p=STATE.prices['ms']||STATE.prices['zs']||STATE.prices['cib'];if(iconEl)iconEl.textContent='💰';nameEl.textContent='金价';const color=getChangeColor(p&&Number.isFinite(p.change)?p.change:null);valEl.textContent=p?`¥${p.price.toFixed(2)}`:'--';valEl.style.color=color;return}
     const idx=Math.min(STATE.toggleIdx,keys.length-1),key=keys[idx]
     const bank=CONFIG.banks.find(b=>b.key===key),tick=CONFIG.ticker.find(t=>t.key===key),item=bank||tick,data=STATE.prices[key]
-    if(item&&data){const color=Number.isFinite(data.change)?(data.change>=0?'#f87171':'#34d399'):'#6b7280';if(iconEl)iconEl.innerHTML=logoHTML(item);nameEl.textContent=tick?item.name:shortName(item.name);const prefix=(item.currency||'¥')==='$'?'$':'¥';valEl.textContent=`${prefix}${data.price.toFixed(2)}`;valEl.style.color=color}
-    else if(item){if(iconEl)iconEl.innerHTML=logoHTML(item);nameEl.textContent=tick?item.name:shortName(item.name);valEl.textContent='--';valEl.style.color='#6b7280'}
+    if(item&&data){const color=getChangeColor(data.change);if(iconEl)iconEl.innerHTML=logoHTML(item);nameEl.textContent=tick?item.name:shortName(item.name);const prefix=(item.currency||'¥')==='$'?'$':'¥';valEl.textContent=`${prefix}${data.price.toFixed(2)}`;valEl.style.color=color}
+    else if(item){if(iconEl)iconEl.innerHTML=logoHTML(item);nameEl.textContent=tick?item.name:shortName(item.name);valEl.textContent='--';valEl.style.color=getChangeColor(null)}
   }
   function manualRefresh(){const btn=document.querySelector('.gm-btn-refresh');if(btn)btn.style.animation='gmSpin 0.6s linear';refreshAllPrices()}
   function toggleTheme(){
@@ -536,6 +606,8 @@
   ============================================================ */
   function showSettings() {
     const overlay = createEl('div', { class: 'gm-overlay', style: { display: 'flex' } })
+    const abortCtl = new AbortController()
+    const closeSettings = () => { abortCtl.abort(); overlay.remove() }
     const panel = createEl('div', { class: 'gm-settings' })
     panel.appendChild(createEl('div', { class: 'gm-settings-title' }, ['设置']))
     const body = createEl('div', { class: 'gm-settings-body' })
@@ -548,7 +620,7 @@
     grp1.appendChild(input); intervalRow.appendChild(grp1)
     const grp2 = createEl('div', { class: 'gm-interval-group' })
     grp2.appendChild(createEl('label', { class: 'gm-settings-label' }, ['悬浮球间隔（秒）']))
-    const cycleInput = createEl('input', { type: 'number', class: 'gm-settings-input gm-input-flex', value: STATE.cycleSeconds, min: 3, max: 60 })
+    const cycleInput = createEl('input', { type: 'number', class: 'gm-settings-input gm-input-flex', value: STATE.cycleSeconds, min: CONFIG.minCycleSeconds, max: CONFIG.maxCycleSeconds })
     grp2.appendChild(cycleInput); intervalRow.appendChild(grp2)
     body.appendChild(intervalRow)
 
@@ -593,7 +665,7 @@
     body.appendChild(holdingsListEl)
 
     const holdAddForm = createEl('div', { class: 'gm-alert-add' })
-    const holdBankSelect = createCustomSelect(CONFIG.banks.map(b => ({ value: b.key, name: b.name, logo: b.logo })))
+    const holdBankSelect = createCustomSelect(CONFIG.banks.map(b => ({ value: b.key, name: b.name, logo: b.logo })), { signal: abortCtl.signal })
     holdAddForm.appendChild(holdBankSelect)
     const holdGInp = createEl('input', { type: 'number', step: '0.01', min: '0', class: 'gm-settings-input gm-input-sm', placeholder: '克数', style: { width: '60px' } })
     const holdCInp = createEl('input', { type: 'number', step: '0.01', min: '0', class: 'gm-settings-input gm-input-sm', placeholder: '成本价', style: { width: '70px' } })
@@ -664,7 +736,7 @@
     body.appendChild(alertListEl)
 
     const addForm = createEl('div', { class: 'gm-alert-add' })
-    const bankSelect = createCustomSelect([...CONFIG.banks, ...CONFIG.ticker].map(t => ({ value: t.key, name: t.name, logo: t.logo })))
+    const bankSelect = createCustomSelect([...CONFIG.banks, ...CONFIG.ticker].map(t => ({ value: t.key, name: t.name, logo: t.logo })), { signal: abortCtl.signal })
     addForm.appendChild(bankSelect)
     const selDir = createEl('select', { class: 'gm-settings-input', style: { width: '60px', flex: 'none' } })
     selDir.appendChild(createEl('option', { value: 'up' }, ['≥']))
@@ -704,28 +776,28 @@
     holdSaveBtn.addEventListener('click', () => {
       let rv = parseInt(input.value, 10); if (isNaN(rv) || rv < CONFIG.minRefresh) rv = CONFIG.minRefresh; if (rv > CONFIG.maxRefresh) rv = CONFIG.maxRefresh
       input.value = rv; if (rv !== STATE.refreshInterval) { STATE.refreshInterval = rv; GM_setValue('refreshInterval', rv); restartTimer() }
-      let cv = parseInt(cycleInput.value, 10); if (isNaN(cv) || cv < 3) cv = 3; if (cv > 60) cv = 60
+      let cv = parseInt(cycleInput.value, 10); if (isNaN(cv) || cv < CONFIG.minCycleSeconds) cv = CONFIG.minCycleSeconds; if (cv > CONFIG.maxCycleSeconds) cv = CONFIG.maxCycleSeconds
       cycleInput.value = cv; if (cv !== STATE.cycleSeconds) { STATE.cycleSeconds = cv; GM_setValue('cycleSeconds', cv); if (STATE.hidden) { stopToggleCycle(); startToggleCycle() } }
       holdingRows.forEach(({ key, gInp, cInp }) => {
         const g = parseFloat(gInp.value) || 0, c = parseFloat(cInp.value) || 0
         STATE.holdings[key] = { g: Math.max(0, g), c: Math.max(0, c) }
       })
-      saveHoldings(); render(); overlay.remove()
+      saveHoldings(); render(); closeSettings()
     })
     btnWrap.appendChild(holdSaveBtn); saveAllBtn.appendChild(btnWrap); body.appendChild(saveAllBtn)
 
     /* --- Info --- */
     const groupInfo = createEl('div', { class: 'gm-settings-group gm-info-text' })
     groupInfo.style.cssText = 'font-size:12px;color:#888;line-height:1.6'
-    groupInfo.innerHTML = '刷新间隔: 60 秒 · 失败自动重试1次<br>缓存: 接口失败时沿用上次数据(标记⚠)<br>提醒: 价格穿越目标价时通知一次<br>提醒冷却: 同规则5分钟内不重复通知<br>行情数据仅供参考，以银行挂牌价为准'
+    groupInfo.innerHTML = `刷新间隔: ${CONFIG.minRefresh} 秒 · 失败自动重试${CONFIG.retryLimit}次<br>缓存: 接口失败时沿用上次数据(标记⚠)<br>提醒: 价格穿越目标价时通知一次<br>提醒冷却: 同规则${CONFIG.alertCooldown / CONFIG.msPerMinute}分钟内不重复通知<br>行情数据仅供参考，以银行挂牌价为准`
     body.appendChild(groupInfo)
 
     panel.appendChild(body)
     const closeX = createEl('span', { class: 'gm-btn gm-btn-close', style: { position: 'absolute', top: '8px', right: '12px', fontSize: '20px' } })
-    closeX.textContent = '×'; closeX.addEventListener('click', () => overlay.remove())
+    closeX.textContent = '×'; closeX.addEventListener('click', closeSettings)
     panel.appendChild(closeX)
     overlay.appendChild(panel)
-    overlay.addEventListener('click', (e) => { if (e.target === overlay) overlay.remove() })
+    overlay.addEventListener('click', (e) => { if (e.target === overlay) closeSettings() })
     document.body.appendChild(overlay)
   }
 
@@ -735,7 +807,7 @@
   /* ============================================================
      Styles (Enhanced with Alert CSS)
   ============================================================ */
-  GM_addStyle(`
+  if (typeof GM_addStyle === 'function') GM_addStyle(`
     :root{--gm-bg:#12141a;--gm-card:#1a1d25;--gm-card-hover:#20232d;--gm-border:#262a35;--gm-border-light:#1e2230;--gm-text-1:#ece8e0;--gm-text-2:#9a9490;--gm-text-3:#6b6665;--gm-accent:#d4a74a;--gm-accent-bg:rgba(212,167,74,0.08);--gm-accent-glow:rgba(212,167,74,0.15);--gm-up:#f87171;--gm-down:#34d399;--gm-radius:16px;--gm-radius-sm:10px;--gm-shadow:0 4px 24px rgba(0,0,0,0.5),0 0 0 1px rgba(212,167,74,0.04);--gm-shadow-hover:0 6px 32px rgba(0,0,0,0.6),0 0 0 1px rgba(212,167,74,0.08);--gm-font:"SF Pro Display",-apple-system,BlinkMacSystemFont,"Inter","Noto Sans SC",sans-serif}
     .gm-light{--gm-bg:#F7F9FC;--gm-card:#FFFFFF;--gm-card-hover:#F0F2F5;--gm-border:#E2E8F0;--gm-border-light:#E8EDF2;--gm-text-1:#1A2436;--gm-text-2:#374151;--gm-text-3:#6B778C;--gm-accent:#B88638;--gm-accent-bg:rgba(184,134,56,0.08);--gm-up:#E05050;--gm-down:#34d399;--gm-shadow:0 2px 12px rgba(0,0,0,0.06),0 0 0 1px rgba(0,0,0,0.03);--gm-shadow-hover:0 4px 16px rgba(0,0,0,0.1),0 0 0 1px rgba(0,0,0,0.04)}
     .gm-light #gm-container{box-shadow:var(--gm-shadow);border-color:var(--gm-border)}
@@ -880,9 +952,11 @@
   /* ============================================================
      Menu Commands
   ============================================================ */
-  GM_registerMenuCommand('📊 切换显示面板 (Alt+G)', () => togglePanel())
-  GM_registerMenuCommand('⟳ 手动刷新数据', () => manualRefresh())
-  GM_registerMenuCommand('⚙ 设置持仓和提醒', () => showSettings())
+  if (typeof GM_registerMenuCommand === 'function') {
+    GM_registerMenuCommand('📊 切换显示面板 (Alt+G)', () => togglePanel())
+    GM_registerMenuCommand('⟳ 手动刷新数据', () => manualRefresh())
+    GM_registerMenuCommand('⚙ 设置持仓和提醒', () => showSettings())
+  }
 
   /* ============================================================
      Init
@@ -891,7 +965,21 @@
     if (document.readyState === 'loading') { document.addEventListener('DOMContentLoaded', init); return }
     if (STATE.initialized) return
     buildUI(); startTimers()
-    document.addEventListener('keydown', (e) => { if (e.altKey && e.key === 'g') { e.preventDefault(); togglePanel() } })
+    document.addEventListener('keydown', (e) => { if (isToggleShortcut(e)) { e.preventDefault(); togglePanel() } })
   }
-  init()
+  if (typeof document !== 'undefined') init()
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = {
+      CONFIG,
+      STATE,
+      calcPortfolio,
+      isToggleShortcut,
+      clampToViewport,
+      getChangeColor,
+      parseCmbQuote,
+      parseUpdateTime,
+      formatUpdateTime,
+      latestQuoteTime,
+    }
+  }
 })()
