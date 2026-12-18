@@ -94,15 +94,16 @@
   function calcPortfolio(bankKey) {
     const price = STATE.prices[bankKey], holding = getHolding(bankKey)
     const available = !!(price && Number.isFinite(price.price))
-    const current = available ? price.price : 0, change = available ? (price.change || 0) : 0
+    const hasChange = available && Number.isFinite(price.change)
+    const current = available ? price.price : 0, change = hasChange ? price.change : null
     const grams = holding.g, costPrice = holding.c
     const marketValue = current * grams, totalCost = costPrice * grams
     const profit = marketValue - totalCost
     const profitPct = totalCost > 0 ? ((current - costPrice) / costPrice) * 100 : 0
-    const dailyProfit = change * grams
+    const dailyProfit = hasChange ? change * grams : null
     const failed = STATE.failedItems.find(f => f.key === bankKey)
     const unavailableReason = available ? '' : (failed ? (failed.unsupported ? '接口暂不支持该银行，暂无法获取价格' : (failed.msg || '数据获取失败')) : '暂无价格数据')
-    return { available, unavailableReason, current, change, changePct: available ? (price.change_pct || 0) : 0, grams, costPrice, marketValue, totalCost, profit, profitPct, dailyProfit }
+    return { available, hasChange, unavailableReason, current, change, changePct: hasChange ? (price.change_pct || 0) : null, grams, costPrice, marketValue, totalCost, profit, profitPct, dailyProfit }
   }
 
   /* ============================================================
@@ -231,8 +232,9 @@
             try {
               const d=JSON.parse(r.responseText)
               if(!d.success || !Number.isFinite(d.sale_value) || d.sale_value<=0) throw new Error(d.error||'汇喵接口无有效价格')
-              resolve({ source:'汇喵', name:code, symbol:code, currency:'¥', price:d.sale_value, change:0,
-                change_pct:0, prev_close:d.purchase_value||0, update_time:'--', cached:false })
+              // 汇喵仅提供买入/赎回价，无涨跌数据，change 置 null 表示不可用
+              resolve({ source:'汇喵', name:code, symbol:code, currency:'¥', price:d.sale_value, change:null,
+                change_pct:null, prev_close:d.purchase_value||0, update_time:'--', cached:false })
             } catch(e){reject(e)}
           }, onerror: reject
         })
@@ -299,14 +301,17 @@
     STATE.alerts.forEach(alert => {
       if (!alert.enabled) return
       const data = STATE.prices[alert.bankKey]
-      if (!data || !data.price) return
+      if (!data || !data.price || data.cached) return
 
       const triggered = alert.type === 'up' ? data.price >= alert.price : data.price <= alert.price
-      if (triggered && (now - (alert.lastTriggered || 0)) > CONFIG.alertCooldown) {
+      const lastState = alert.lastState == null ? false : alert.lastState
+      // 仅在从“未达标”跨越到“达标”的那一刻提醒一次，避免价格持续在阈值一侧反复推送
+      if (triggered && !lastState && (now - (alert.lastTriggered || 0)) > CONFIG.alertCooldown) {
         sendAlertNotification(alert, data)
         alert.lastTriggered = now
         changed = true
       }
+      if (triggered !== lastState) { alert.lastState = triggered; changed = true }
     })
     if (changed) saveAlerts()
   }
@@ -320,7 +325,7 @@
 
     GM_notification({
       title: `${dir} ${name}`,
-      text: `当前价: ${prefix}${data.price.toFixed(2)}\n目标价: ${prefix}${alert.price.toFixed(2)}\n涨跌幅: ${data.change >= 0 ? '+' : ''}${data.change?.toFixed(2) || '--'}`,
+      text: `当前价: ${prefix}${data.price.toFixed(2)}\n目标价: ${prefix}${alert.price.toFixed(2)}\n涨跌幅: ${Number.isFinite(data.change) ? (data.change >= 0 ? '+' : '') + data.change.toFixed(2) : '--'}`,
       image: item?.logo || undefined,
       timeout: 8000,
       onclick: () => { showPanel(); window.focus() }
@@ -352,9 +357,10 @@
     const items = tickerItems(), bar = createEl('div',{class:'gm-ticker-bar'}), wrap = createEl('div',{class:'gm-ticker-wrap'})
     const renderItems = (container) => {
       items.forEach(item => {
-        const d=item.data, up=d&&d.change>=0, color=d?(up?'#e74c3c':'#2ecc71'):'#999'
+        const d=item.data, hasChg=d&&Number.isFinite(d.change), up=hasChg&&d.change>=0
+        const color=d?(hasChg?(up?'#e74c3c':'#2ecc71'):'#999'):'#999'
         const el = createEl('div',{class:'gm-ticker-item'})
-        el.innerHTML = `<span class="gm-ticker-icon">${logoHTML(item)}</span><span class="gm-ticker-name">${item.name}</span><span class="gm-ticker-price" style="color:${color}">${d?fmtPrice(d.price,item.currency):'--'}</span><span class="gm-ticker-arrow" style="color:${color}">${d?(up?'▲':'▼'):''}</span>`
+        el.innerHTML = `<span class="gm-ticker-icon">${logoHTML(item)}</span><span class="gm-ticker-name">${item.name}</span><span class="gm-ticker-price" style="color:${color}">${d?fmtPrice(d.price,item.currency):'--'}</span><span class="gm-ticker-arrow" style="color:${color}">${hasChg?(up?'▲':'▼'):''}</span>`
         container.appendChild(el)
       })
     }
@@ -368,19 +374,23 @@
     let totalMarket=0, totalCost=0, totalDaily=0
     const rows = createEl('div',{class:'gm-pf-section'})
     const unavailableCount = held.filter(b => !calcPortfolio(b.key).available).length
+    const noChangeCount = held.filter(b => { const pf=calcPortfolio(b.key); return pf.available && !pf.hasChange }).length
     const warnText = unavailableCount ? ' · ' + unavailableCount + '项数据不可用' : ''
-    held.forEach(b => { const pf=calcPortfolio(b.key); if(!pf.available) return; totalMarket+=pf.marketValue; totalCost+=pf.totalCost; totalDaily+=pf.dailyProfit })
+    held.forEach(b => { const pf=calcPortfolio(b.key); if(!pf.available) return; totalMarket+=pf.marketValue; totalCost+=pf.totalCost; totalDaily+=pf.dailyProfit||0 })
     const totalProfit=totalMarket-totalCost, totalPct=totalCost>0?(totalProfit/totalCost)*100:0
     const pColor=totalProfit>=0?'#e74c3c':'#2ecc71', dColor=totalDaily>=0?'#e74c3c':'#2ecc71'
     const totalDailyPct=totalMarket-totalDaily>0?(totalDaily/(totalMarket-totalDaily))*100:0
+    // 日盈亏仅统计有涨跌数据的持仓；若存在无涨跌数据的持仓，标注提示且不显示可能失真的汇总值
+    const dailyValue = noChangeCount ? '--' : `${totalDaily>=0?'+':''}¥${totalDaily.toFixed(2)}`
+    const dailyPctValue = noChangeCount ? '--' : `${totalDailyPct>=0?'+':''}${totalDailyPct.toFixed(2)}%`
 
     const summ = createEl('div',{class:'gm-pf-summary'})
-    summ.innerHTML = `<div class="gm-pf-summary-title">持仓汇总<span class="gm-pf-summary-warn">${warnText}</span></div><div class="gm-pf-summary-grid"><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">市值</div><div class="gm-pf-cell-val">¥${totalMarket.toFixed(2)}</div></div><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">日盈亏</div><div class="gm-pf-cell-val" style="color:${dColor}">${totalDaily>=0?'+':''}¥${totalDaily.toFixed(2)}</div></div><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">日收益率</div><div class="gm-pf-cell-val" style="color:${dColor}">${totalDailyPct>=0?'+':''}${totalDailyPct.toFixed(2)}%</div></div><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">成本</div><div class="gm-pf-cell-val">¥${totalCost.toFixed(2)}</div></div><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">总收益</div><div class="gm-pf-cell-val" style="color:${pColor}">${totalProfit>=0?'+':''}¥${totalProfit.toFixed(2)}</div></div><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">总收益率</div><div class="gm-pf-cell-val" style="color:${pColor}">${totalPct>=0?'+':''}${totalPct.toFixed(2)}%</div></div></div>`
+    summ.innerHTML = `<div class="gm-pf-summary-title">持仓汇总<span class="gm-pf-summary-warn">${warnText}</span></div><div class="gm-pf-summary-grid"><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">市值</div><div class="gm-pf-cell-val">¥${totalMarket.toFixed(2)}</div></div><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">日盈亏</div><div class="gm-pf-cell-val" style="color:${dColor}">${dailyValue}</div></div><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">日收益率</div><div class="gm-pf-cell-val" style="color:${dColor}">${dailyPctValue}</div></div><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">成本</div><div class="gm-pf-cell-val">¥${totalCost.toFixed(2)}</div></div><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">总收益</div><div class="gm-pf-cell-val" style="color:${pColor}">${totalProfit>=0?'+':''}¥${totalProfit.toFixed(2)}</div></div><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">总收益率</div><div class="gm-pf-cell-val" style="color:${pColor}">${totalPct>=0?'+':''}${totalPct.toFixed(2)}%</div></div></div>`
     rows.appendChild(summ)
 
     held.forEach(b => {
-      const pf=calcPortfolio(b.key), data=pf.available?STATE.prices[b.key]:null, up=data&&data.change>=0
-      const color=pf.available?(up?'#f87171':'#34d399'):'#6b7280'
+      const pf=calcPortfolio(b.key), data=pf.available?STATE.prices[b.key]:null, up=pf.hasChange&&data.change>=0
+      const color=pf.available?(pf.hasChange?(up?'#f87171':'#34d399'):'#6b7280'):'#6b7280'
       const card=createEl('div',{class:'gm-pf-card'})
       const hdr=createEl('div',{class:'gm-pf-card-header'})
       hdr.innerHTML=`<span class="gm-pf-card-name">${logoHTML(b)} ${b.name}</span><span class="gm-pf-card-hold">${pf.grams.toFixed(2)}g</span>`
@@ -389,10 +399,11 @@
         card.appendChild(createEl('div',{class:'gm-pf-unavailable'},[pf.unavailableReason]))
         rows.appendChild(card); return
       }
-      const profitColor=pf.profit>=0?'#f87171':'#34d399', dailyColor=pf.dailyProfit>=0?'#f87171':'#34d399'
+      const profitColor=pf.profit>=0?'#f87171':'#34d399', dailyColor=pf.hasChange?(pf.dailyProfit>=0?'#f87171':'#34d399'):'#6b7280'
       const grid=createEl('div',{class:'gm-pf-card-grid3'})
-      const arrow=up?'▲':'▼'
-      grid.innerHTML=`<div class="gm-pf-cell"><div class="gm-pf-cell-lbl">当前价</div><div class="gm-pf-cell-val" style="color:${color}">${arrow} ¥${pf.current.toFixed(2)}</div></div><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">市值</div><div class="gm-pf-cell-val">¥${pf.marketValue.toFixed(2)}</div></div><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">日盈亏</div><div class="gm-pf-cell-val" style="color:${dailyColor}">${pf.dailyProfit>=0?'+':''}¥${pf.dailyProfit.toFixed(2)}</div></div><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">成本价</div><div class="gm-pf-cell-val">${pf.costPrice>0?'¥'+pf.costPrice.toFixed(2):'--'}</div></div><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">成本</div><div class="gm-pf-cell-val">¥${pf.totalCost.toFixed(2)}</div></div><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">总盈亏</div><div class="gm-pf-cell-val" style="color:${profitColor}">${pf.profit>=0?'+':''}¥${pf.profit.toFixed(2)}</div></div>`
+      const arrow=pf.hasChange?(up?'▲':'▼'):''
+      const dailyPfText=pf.hasChange?`${pf.dailyProfit>=0?'+':''}¥${pf.dailyProfit.toFixed(2)}`:'--'
+      grid.innerHTML=`<div class="gm-pf-cell"><div class="gm-pf-cell-lbl">当前价</div><div class="gm-pf-cell-val" style="color:${color}">${arrow} ¥${pf.current.toFixed(2)}</div></div><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">市值</div><div class="gm-pf-cell-val">¥${pf.marketValue.toFixed(2)}</div></div><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">日盈亏</div><div class="gm-pf-cell-val" style="color:${dailyColor}">${dailyPfText}</div></div><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">成本价</div><div class="gm-pf-cell-val">${pf.costPrice>0?'¥'+pf.costPrice.toFixed(2):'--'}</div></div><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">成本</div><div class="gm-pf-cell-val">¥${pf.totalCost.toFixed(2)}</div></div><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">总盈亏</div><div class="gm-pf-cell-val" style="color:${profitColor}">${pf.profit>=0?'+':''}¥${pf.profit.toFixed(2)}</div></div>`
       card.appendChild(grid); rows.appendChild(card)
     })
     return rows
@@ -505,10 +516,10 @@
     const iconEl=btn.querySelector('.gm-toggle-icon'),nameEl=btn.querySelector('.gm-toggle-name'),valEl=btn.querySelector('.gm-toggle-value')
     if(!nameEl||!valEl)return
     const keys=STATE.toggleBankKeys
-    if(!keys||keys.length===0){const p=STATE.prices['ms']||STATE.prices['zs']||STATE.prices['cib'];if(iconEl)iconEl.textContent='💰';nameEl.textContent='金价';const color=p?(p.change>=0?'#f87171':'#34d399'):'#6b7280';valEl.textContent=p?`¥${p.price.toFixed(2)}`:'--';valEl.style.color=color;return}
+    if(!keys||keys.length===0){const p=STATE.prices['ms']||STATE.prices['zs']||STATE.prices['cib'];if(iconEl)iconEl.textContent='💰';nameEl.textContent='金价';const color=p&&Number.isFinite(p.change)?(p.change>=0?'#f87171':'#34d399'):'#6b7280';valEl.textContent=p?`¥${p.price.toFixed(2)}`:'--';valEl.style.color=color;return}
     const idx=Math.min(STATE.toggleIdx,keys.length-1),key=keys[idx]
     const bank=CONFIG.banks.find(b=>b.key===key),tick=CONFIG.ticker.find(t=>t.key===key),item=bank||tick,data=STATE.prices[key]
-    if(item&&data){const color=data.change>=0?'#f87171':'#34d399';if(iconEl)iconEl.innerHTML=logoHTML(item);nameEl.textContent=tick?item.name:shortName(item.name);const prefix=(item.currency||'¥')==='$'?'$':'¥';valEl.textContent=`${prefix}${data.price.toFixed(2)}`;valEl.style.color=color}
+    if(item&&data){const color=Number.isFinite(data.change)?(data.change>=0?'#f87171':'#34d399'):'#6b7280';if(iconEl)iconEl.innerHTML=logoHTML(item);nameEl.textContent=tick?item.name:shortName(item.name);const prefix=(item.currency||'¥')==='$'?'$':'¥';valEl.textContent=`${prefix}${data.price.toFixed(2)}`;valEl.style.color=color}
     else if(item){if(iconEl)iconEl.innerHTML=logoHTML(item);nameEl.textContent=tick?item.name:shortName(item.name);valEl.textContent='--';valEl.style.color='#6b7280'}
   }
   function manualRefresh(){const btn=document.querySelector('.gm-btn-refresh');if(btn)btn.style.animation='gmSpin 0.6s linear';refreshAllPrices()}
@@ -706,7 +717,7 @@
     /* --- Info --- */
     const groupInfo = createEl('div', { class: 'gm-settings-group gm-info-text' })
     groupInfo.style.cssText = 'font-size:12px;color:#888;line-height:1.6'
-    groupInfo.innerHTML = '数据来源: 京东金融 / 招商银行<br>接口限流: 2次/秒/IP · 失败自动重试1次<br>缓存: 接口失败时沿用上次数据(标记⚠)<br>提醒冷却: 同规则5分钟内不重复通知'
+    groupInfo.innerHTML = '刷新间隔: 60 秒 · 失败自动重试1次<br>缓存: 接口失败时沿用上次数据(标记⚠)<br>提醒: 价格穿越目标价时通知一次<br>提醒冷却: 同规则5分钟内不重复通知<br>行情数据仅供参考，以银行挂牌价为准'
     body.appendChild(groupInfo)
 
     panel.appendChild(body)
