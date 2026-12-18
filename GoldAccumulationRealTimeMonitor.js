@@ -15,7 +15,7 @@
 // @connect      m.cmbchina.com
 // @connect      api.jdjygold.com
 // @connect      www.zhengmeili.asia
-// @license      MIT
+// @license      MIT OR GPL-3.0
 // ==/UserScript==
 
 ;(function () {
