@@ -57,7 +57,6 @@
     holdings: loadHoldings(),
     alerts: loadAlerts(),
     loading: true,
-    failCount: 0,
     failedItems: [],
     timerId: null,
     initialized: false,
@@ -284,7 +283,6 @@
     } finally {
       STATE.fetching = false
     }
-    STATE.failCount = failed.length
     STATE.failedItems = failed
     STATE.loading = false
     checkPriceAlerts()
@@ -333,8 +331,6 @@
      Helpers
   ============================================================ */
   function fmtPrice(v, currency) { return v==null?'--': currency==='$'?`$${v.toFixed(2)}`:`¥${v.toFixed(2)}` }
-  function fmtChange(v) { return v==null?'--':(v>0?'+':'')+v.toFixed(2) }
-  function isUp(d) { return d && d.change != null && d.change >= 0 }
   function shortName(name) { return name.slice(0, 2) }
   function logoHTML(b) { return b.logo ? `<img class="gm-bank-logo" src="${b.logo}" alt="" onerror="this.style.display='none'">` : (b.icon||'') }
 
@@ -473,7 +469,6 @@
     btn.appendChild(createEl('span',{class:'gm-toggle-value'},['--']))
     btn.addEventListener('click',showPanel)
     document.body.appendChild(btn); makeDraggable(btn,btn,true); restoreTogglePos(btn)
-    STATE._toggleIcon=btn.querySelector('.gm-toggle-icon')
   }
   function restoreTogglePos(btn){const p=STATE.pos;if(p?.toggleLeft)btn.style.left=p.toggleLeft;if(p?.toggleTop)btn.style.top=p.toggleTop;if(p?.toggleRight)btn.style.right=p.toggleRight}
 
@@ -497,7 +492,7 @@
   /* ============================================================
      Actions
   ============================================================ */
-  function getHeldBankKeys(){return CONFIG.banks.filter(b=>{const h=getHolding(b.key);return h.g>0&&h.c>0})}
+  function getHeldBankKeys(){return getHeldBanks().map(b=>b.key)}
 
   function hidePanel(saveState=true){STATE.hidden=true;if(saveState)GM_setValue('hidden',true);const root=document.getElementById('gm-root');if(root)root.style.display='none';const btn=document.getElementById('gm-toggle-btn');if(btn)btn.style.display='flex';refreshToggleBanks();STATE.toggleIdx=0;updateToggleDisplay();startToggleCycle()}
   function showPanel(){STATE.hidden=false;GM_setValue('hidden',false);const root=document.getElementById('gm-root');if(root)root.style.display='block';const btn=document.getElementById('gm-toggle-btn');if(btn)btn.style.display='none';stopToggleCycle();render()}
@@ -724,8 +719,7 @@
   }
 
   function restartTimer() { if (STATE.timerId) clearInterval(STATE.timerId); startTimers() }
-  function startTimers() { fetchAll(); STATE.timerId = setInterval(fetchAll, STATE.refreshInterval * 1000) }
-  async function fetchAll() { await refreshAllPrices() }
+  function startTimers() { refreshAllPrices(); STATE.timerId = setInterval(refreshAllPrices, STATE.refreshInterval * 1000) }
 
   /* ============================================================
      Styles (Enhanced with Alert CSS)
