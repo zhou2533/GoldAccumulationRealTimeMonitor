@@ -29,6 +29,10 @@
     const n = Number(value)
     return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback
   }
+  function nonNegativeNumber(value) {
+    const n = Number(value)
+    return Number.isFinite(n) && n > 0 ? n : 0
+  }
 
   const CONFIG = {
     apiBase: 'https://jin.20021002.xyz/api.php',
@@ -96,7 +100,22 @@
     return clampNumber(saved, CONFIG.minCycleSeconds, CONFIG.maxCycleSeconds, CONFIG.defaultCycleSeconds)
   }
   function loadAlerts() {
-    try { return GM_getValue('alerts', []) } catch { return [] }
+    try {
+      const saved = GM_getValue('alerts', [])
+      if (!Array.isArray(saved)) return []
+      const validKeys = new Set([...CONFIG.banks, ...CONFIG.ticker].map(t => t.key))
+      return saved
+        .filter(a => a && validKeys.has(a.bankKey) && (a.type === 'up' || a.type === 'down') && Number.isFinite(Number(a.price)) && Number(a.price) > 0)
+        .map((a, i) => ({
+          id: typeof a.id === 'string' && a.id ? a.id : `restored-${i}`,
+          bankKey: a.bankKey,
+          type: a.type,
+          price: Number(a.price),
+          enabled: a.enabled !== false,
+          lastTriggered: nonNegativeNumber(a.lastTriggered),
+          lastState: a.lastState === true,
+        }))
+    } catch { return [] }
   }
   function saveAlerts() { GM_setValue('alerts', STATE.alerts) }
 
@@ -113,10 +132,20 @@
   }
   function loadHoldings() {
     const defaults = { ms:{g:0,c:0}, zs:{g:0,c:0}, cib:{g:0,c:0}, icbc:{g:0,c:0}, cmb:{g:0,c:0}, cgb:{g:0,c:0}, citic:{g:0,c:0}, ccb:{g:0,c:0}, boc:{g:0,c:0} }
-    try { return { ...defaults, ...(GM_getValue('holdings', {}) || {}) } } catch { return defaults }
+    try {
+      const saved = GM_getValue('holdings', {}) || {}
+      Object.keys(defaults).forEach(key => {
+        const h = saved[key] || {}
+        defaults[key] = { g: nonNegativeNumber(h.g), c: nonNegativeNumber(h.c) }
+      })
+    } catch { /* 使用默认空持仓 */ }
+    return defaults
   }
   function saveHoldings() { GM_setValue('holdings', STATE.holdings) }
-  function getHolding(key) { const h = STATE.holdings[key]; return h ? { g: h.g||0, c: h.c||0 } : { g:0, c:0 } }
+  function getHolding(key) {
+    const h = STATE.holdings[key]
+    return { g: nonNegativeNumber(h && h.g), c: nonNegativeNumber(h && h.c) }
+  }
 
   function calcPortfolio(bankKey) {
     const price = STATE.prices[bankKey], holding = getHolding(bankKey)
@@ -246,22 +275,33 @@
       })
     })
   }
+  function parseJdQuote(payload, code) {
+    const x = payload?.resultData?.data
+    const price = finiteOrNull(x && x.lastPrice)
+    if (!isValidPrice(price)) throw new Error('京东接口无有效价格')
+    const raisePct = finiteOrNull(x.raisePercent), prevClose = finiteOrNull(x.preClose)
+    return { source:'JD', name:x.name || code, symbol:code, currency:'¥', price,
+      change:finiteOrNull(x.raise),
+      change_pct:raisePct == null ? null : Math.round(raisePct * 10000) / 100,
+      prev_close:prevClose ?? 0, update_time:x.tradeDateTime || x.updateTime || '--', cached:false }
+  }
   function fetchJDGoldPrice(code) {
     return new Promise((resolve, reject) => {
       GM_xmlhttpRequest({ method:'GET', url:`https://api.jdjygold.com/gw2/generic/produTools/h5/m/getGoldPrice?goldCode=${code}`, timeout:CONFIG.requestTimeout,
         onload(r) {
-          try {
-            const d=JSON.parse(r.responseText), x=d.resultData?.data
-            if(!x || !Number.isFinite(x.lastPrice) || x.lastPrice<=0) throw new Error('京东接口无有效价格')
-            const raisePct = finiteOrNull(x.raisePercent)
-            resolve({ source:'JD', name:x.name||code, symbol:code, currency:'¥', price:x.lastPrice,
-              change:finiteOrNull(x.raise),
-              change_pct:raisePct==null?null:Math.round(raisePct*10000)/100,
-              prev_close:Number.isFinite(x.preClose)?x.preClose:0, update_time:x.tradeDateTime||x.updateTime||'--', cached:false })
-          } catch(e){reject(e)}
+          try { resolve(parseJdQuote(JSON.parse(r.responseText), code)) } catch(e){ reject(e) }
         }, onerror: reject
       })
     })
+  }
+  function parseHuimiaoQuote(payload, code) {
+    if (!payload || !payload.success) throw new Error(payload?.error || '汇喵接口无有效价格')
+    const price = finiteOrNull(payload.sale_value)
+    if (!isValidPrice(price)) throw new Error(payload.error || '汇喵接口无有效价格')
+    // 汇喵仅提供买入/赎回价，无涨跌数据，change 置 null 表示不可用
+    const purchase = finiteOrNull(payload.purchase_value)
+    return { source:'汇喵', name:code, symbol:code, currency:'¥', price, change:null,
+      change_pct:null, prev_close:purchase ?? 0, update_time:'--', cached:false }
   }
   function fetchHuimiaoPrice(code) {
     return new Promise((resolve, reject) => {
@@ -269,13 +309,7 @@
         STATE.lastHuimiaoAt = Date.now()
         GM_xmlhttpRequest({ method:'GET', url:`https://www.zhengmeili.asia/ec/skill/gateway?type=rates_latest&currency_type=Gold&bank_type=${code}`, timeout:CONFIG.huimiaoTimeout,
           onload(r) {
-            try {
-              const d=JSON.parse(r.responseText)
-              if(!d.success || !Number.isFinite(d.sale_value) || d.sale_value<=0) throw new Error(d.error||'汇喵接口无有效价格')
-              // 汇喵仅提供买入/赎回价，无涨跌数据，change 置 null 表示不可用
-              resolve({ source:'汇喵', name:code, symbol:code, currency:'¥', price:d.sale_value, change:null,
-                change_pct:null, prev_close:d.purchase_value||0, update_time:'--', cached:false })
-            } catch(e){reject(e)}
+            try { resolve(parseHuimiaoQuote(JSON.parse(r.responseText), code)) } catch(e){ reject(e) }
           }, onerror: reject
         })
       }
@@ -1029,11 +1063,15 @@
       clampNumber,
       finiteOrNull,
       isValidPrice,
+      loadHoldings,
+      loadAlerts,
       fetchBasePrice,
       isToggleShortcut,
       clampToViewport,
       getChangeColor,
       parseCmbQuote,
+      parseJdQuote,
+      parseHuimiaoQuote,
       parseUpdateTime,
       formatUpdateTime,
       latestQuoteTime,

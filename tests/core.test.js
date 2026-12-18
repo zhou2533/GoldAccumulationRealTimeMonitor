@@ -17,11 +17,15 @@ const {
   clampNumber,
   finiteOrNull,
   isValidPrice,
+  loadHoldings,
+  loadAlerts,
   fetchBasePrice,
   isToggleShortcut,
   clampToViewport,
   getChangeColor,
   parseCmbQuote,
+  parseJdQuote,
+  parseHuimiaoQuote,
   formatUpdateTime,
   latestQuoteTime,
 } = require('../GoldAccumulationRealTimeMonitor.js')
@@ -201,4 +205,84 @@ test('伦敦金缺失涨跌字段归一为 null', async () => {
   } finally {
     globalThis.GM_xmlhttpRequest = original
   }
+})
+
+test('本地脏持仓与提醒数据会被清洗', () => {
+  const original = globalThis.GM_getValue
+  globalThis.GM_getValue = (key, fallback) => {
+    if (key === 'holdings') return {
+      ms: { g: '10.5', c: '700' },
+      zs: { g: 'abc', c: '-3' },
+      cib: { g: Infinity, c: NaN },
+    }
+    if (key === 'alerts') return [
+      { bankKey: 'ms', type: 'up', price: '800', enabled: false, lastTriggered: 'x' },
+      { bankKey: 'unknown', type: 'up', price: 100 },
+      { bankKey: 'jd', type: 'sideways', price: 100 },
+      { bankKey: 'gj', type: 'down', price: 0 },
+      { bankKey: 'gj', type: 'down', price: '123.5', lastState: true },
+    ]
+    return fallback
+  }
+  try {
+    const holdings = loadHoldings()
+    assert.deepEqual(holdings.ms, { g: 10.5, c: 700 })
+    assert.deepEqual(holdings.zs, { g: 0, c: 0 })
+    assert.deepEqual(holdings.cib, { g: 0, c: 0 })
+
+    const alerts = loadAlerts()
+    assert.equal(alerts.length, 2)
+    assert.equal(alerts[0].bankKey, 'ms')
+    assert.equal(alerts[0].price, 800)
+    assert.equal(alerts[0].enabled, false)
+    assert.equal(alerts[0].lastTriggered, 0)
+    assert.equal(alerts[1].bankKey, 'gj')
+    assert.equal(alerts[1].lastState, true)
+  } finally {
+    globalThis.GM_getValue = original
+  }
+})
+
+test('京东报价解析统一数值并保留缺失涨跌语义', () => {
+  const quote = parseJdQuote({
+    resultData: {
+      data: {
+        name: '测试金',
+        lastPrice: '780.5',
+        raise: '5.2',
+        raisePercent: 0.0067,
+        preClose: '775.3',
+        tradeDateTime: '2026-12-18 15:00:00',
+      },
+    },
+  }, 'CODE')
+  assert.equal(quote.price, 780.5)
+  assert.equal(quote.change, 5.2)
+  assert.equal(quote.change_pct, 0.67)
+  assert.equal(quote.prev_close, 775.3)
+  assert.equal(quote.update_time, '2026-12-18 15:00:00')
+
+  const noChange = parseJdQuote({ resultData: { data: { lastPrice: 780.5 } } }, 'CODE')
+  assert.equal(noChange.change, null)
+  assert.equal(noChange.change_pct, null)
+  assert.throws(
+    () => parseJdQuote({ resultData: { data: { lastPrice: 0 } } }, 'CODE'),
+    /京东接口无有效价格/
+  )
+})
+
+test('汇喵报价解析接受字符串数值且保持无涨跌语义', () => {
+  const quote = parseHuimiaoQuote({ success: 1, sale_value: '782.4', purchase_value: '780.1' }, 'BOC')
+  assert.equal(quote.price, 782.4)
+  assert.equal(quote.change, null)
+  assert.equal(quote.change_pct, null)
+  assert.equal(quote.prev_close, 780.1)
+  assert.throws(
+    () => parseHuimiaoQuote({ success: false, error: '维护中' }, 'BOC'),
+    /维护中/
+  )
+  assert.throws(
+    () => parseHuimiaoQuote({ success: 1, sale_value: 'abc' }, 'BOC'),
+    /汇喵接口无有效价格/
+  )
 })
