@@ -16,6 +16,8 @@ const {
   checkPriceAlerts,
   clampNumber,
   finiteOrNull,
+  isValidPrice,
+  fetchBasePrice,
   isToggleShortcut,
   clampToViewport,
   getChangeColor,
@@ -41,6 +43,7 @@ test('拖拽位置被限制在视口内', () => {
 test('涨跌颜色统一使用 CSS 变量', () => {
   assert.equal(getChangeColor(1), 'var(--gm-up)')
   assert.equal(getChangeColor(-1), 'var(--gm-down)')
+  assert.equal(getChangeColor(0), 'var(--gm-text-3)')
   assert.equal(getChangeColor(null), 'var(--gm-text-3)')
 })
 
@@ -159,4 +162,43 @@ test('价格回落后再次达标可重新提醒', () => {
   checkPriceAlerts()
   assert.equal(notifications.length, 1)
   assert.equal(STATE.alerts[0].lastState, true)
+})
+
+test('仅填克数时显示市值但不计算收益', () => {
+  STATE.holdings = { ms: { g: 10, c: 0 } }
+  STATE.prices = { ms: { price: 800, change: 1, change_pct: 0.1 } }
+
+  const pf = calcPortfolio('ms')
+  assert.equal(pf.hasCost, false)
+  assert.equal(pf.marketValue, 8000)
+  assert.equal(pf.profit, null)
+  assert.equal(pf.profitPct, null)
+  assert.equal(pf.dailyProfit, 10)
+})
+
+test('价格有效性统一校验正数与上限', () => {
+  assert.equal(isValidPrice(780.5), true)
+  assert.equal(isValidPrice(0), false)
+  assert.equal(isValidPrice(-1), false)
+  assert.equal(isValidPrice(CONFIG.maxGoldPrice + 1), false)
+  assert.equal(isValidPrice('780.5'), false)
+})
+
+test('伦敦金缺失涨跌字段归一为 null', async () => {
+  const original = globalThis.GM_xmlhttpRequest
+  globalThis.GM_xmlhttpRequest = ({ onload }) => onload({
+    responseText: JSON.stringify({
+      code: 200,
+      data: { price: '2380.5', change: '', change_pct: null, time: '2026-12-18 10:00:00' },
+    }),
+  })
+  try {
+    const data = await fetchBasePrice('gj')
+    assert.equal(data.price, 2380.5)
+    assert.equal(data.change, null)
+    assert.equal(data.change_pct, null)
+    assert.equal(data.update_time, '2026-12-18 10:00:00')
+  } finally {
+    globalThis.GM_xmlhttpRequest = original
+  }
 })

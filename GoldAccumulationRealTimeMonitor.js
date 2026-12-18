@@ -124,13 +124,14 @@
     const hasChange = available && Number.isFinite(price.change)
     const current = available ? price.price : 0, change = hasChange ? price.change : null
     const grams = holding.g, costPrice = holding.c
+    const hasCost = costPrice > 0
     const marketValue = current * grams, totalCost = costPrice * grams
-    const profit = marketValue - totalCost
-    const profitPct = totalCost > 0 ? ((current - costPrice) / costPrice) * 100 : 0
+    const profit = hasCost ? marketValue - totalCost : null
+    const profitPct = hasCost && totalCost > 0 ? ((current - costPrice) / costPrice) * 100 : null
     const dailyProfit = hasChange ? change * grams : null
     const failed = STATE.failedItems.find(f => f.key === bankKey)
     const unavailableReason = available ? '' : (failed ? (failed.unsupported ? '接口暂不支持该银行，暂无法获取价格' : (failed.msg || '数据获取失败')) : '暂无价格数据')
-    return { available, hasChange, unavailableReason, current, change, changePct: hasChange && Number.isFinite(price.change_pct) ? price.change_pct : null, grams, costPrice, marketValue, totalCost, profit, profitPct, dailyProfit }
+    return { available, hasChange, hasCost, unavailableReason, current, change, changePct: hasChange && Number.isFinite(price.change_pct) ? price.change_pct : null, grams, costPrice, marketValue, totalCost, profit, profitPct, dailyProfit }
   }
 
   /* ============================================================
@@ -230,7 +231,17 @@
   function fetchBasePrice(type) {
     return new Promise((resolve, reject) => {
       GM_xmlhttpRequest({ method:'GET', url:`${CONFIG.apiBase}?type=${type}`, timeout:CONFIG.requestTimeout,
-        onload(r) { try { const d=JSON.parse(r.responseText); d.code===200?resolve(d.data):reject(new Error(d.msg)) } catch(e){reject(e)} },
+        onload(r) {
+          try {
+            const d = JSON.parse(r.responseText)
+            if (d.code !== 200) throw new Error(d.msg || '接口返回异常')
+            const x = d.data || {}
+            const prevClose = finiteOrNull(x.prev_close)
+            resolve({ ...x, source: x.source || 'API', name: x.name || type, symbol: x.symbol || type, currency: x.currency || '¥',
+              price: finiteOrNull(x.price), change: finiteOrNull(x.change), change_pct: finiteOrNull(x.change_pct),
+              prev_close: prevClose ?? 0, update_time: x.update_time || x.time || '--', cached: false })
+          } catch (e) { reject(e) }
+        },
         onerror: reject
       })
     })
@@ -303,7 +314,7 @@
       const results = await Promise.all(allItems.map(async item => {
         try {
           const data = await fetchPrice(item)
-          if (!data || !Number.isFinite(data.price)) throw new Error('价格数据无效')
+          if (!data || !isValidPrice(data.price)) throw new Error('价格数据无效')
           return { item, data: { ...data, cached: false } }
         } catch (e) {
           return { item, msg: (e && e.message) || '请求失败' }
@@ -379,6 +390,9 @@
     const n = Number(v)
     return Number.isFinite(n) ? n : null
   }
+  function isValidPrice(price) {
+    return Number.isFinite(price) && price > 0 && price <= CONFIG.maxGoldPrice
+  }
   function isToggleShortcut(e) {
     return !!(e && e.altKey && !e.ctrlKey && !e.metaKey && e.key && e.key.toLowerCase() === 'g')
   }
@@ -387,8 +401,8 @@
     return Math.max(0, Math.min(value, max))
   }
   function getChangeColor(change) {
-    if (!Number.isFinite(change)) return 'var(--gm-text-3)'
-    return change >= 0 ? 'var(--gm-up)' : 'var(--gm-down)'
+    if (!Number.isFinite(change) || change === 0) return 'var(--gm-text-3)'
+    return change > 0 ? 'var(--gm-up)' : 'var(--gm-down)'
   }
   function parseUpdateTime(value, now = Date.now()) {
     if (value == null || value === '' || value === '--') return null
@@ -427,7 +441,7 @@
   /* ============================================================
      Render
   ============================================================ */
-  function getHeldBanks() { return CONFIG.banks.filter(b => { const h=getHolding(b.key); return h.g>0&&h.c>0 }) }
+  function getHeldBanks() { return CONFIG.banks.filter(b => getHolding(b.key).g > 0) }
   function tickerItems() {
     const items = []
     CONFIG.ticker.forEach(t => { const d=STATE.prices[t.key]; if(d) items.push({...t, data:d, currency:t.currency||'¥'}) })
@@ -456,39 +470,54 @@
   function renderPortfolioSection() {
     const held = getHeldBanks()
     if (held.length === 0) return null
-    let totalMarket=0, totalCost=0, totalDaily=0
     const rows = createEl('div',{class:'gm-pf-section'})
-    const unavailableCount = held.filter(b => !calcPortfolio(b.key).available).length
-    const noChangeCount = held.filter(b => { const pf=calcPortfolio(b.key); return pf.available && !pf.hasChange }).length
-    const warnText = unavailableCount ? ' · ' + unavailableCount + '项数据不可用' : ''
-    held.forEach(b => { const pf=calcPortfolio(b.key); if(!pf.available) return; totalMarket+=pf.marketValue; totalCost+=pf.totalCost; totalDaily+=pf.dailyProfit||0 })
-    const totalProfit=totalMarket-totalCost, totalPct=totalCost>0?(totalProfit/totalCost)*100:0
-    const pColor=getChangeColor(totalProfit), dColor=getChangeColor(noChangeCount ? null : totalDaily)
-    const totalDailyPct=totalMarket-totalDaily>0?(totalDaily/(totalMarket-totalDaily))*100:0
-    // 日盈亏仅统计有涨跌数据的持仓；若存在无涨跌数据的持仓，标注提示且不显示可能失真的汇总值
+    const pfList = held.map(b => calcPortfolio(b.key))
+    const unavailableCount = pfList.filter(pf => !pf.available).length
+    const noChangeCount = pfList.filter(pf => pf.available && !pf.hasChange).length
+    const noCostCount = pfList.filter(pf => pf.available && !pf.hasCost).length
+    const warnParts = []
+    if (unavailableCount) warnParts.push(`${unavailableCount}项数据不可用`)
+    if (noCostCount) warnParts.push(`${noCostCount}项未填成本`)
+    const warnText = warnParts.length ? ' · ' + warnParts.join(' · ') : ''
+    let totalMarket=0, totalCost=0, totalDaily=0
+    pfList.forEach(pf => {
+      if (!pf.available) return
+      totalMarket += pf.marketValue
+      totalCost += pf.totalCost
+      totalDaily += pf.dailyProfit || 0
+    })
+    const totalProfit = noCostCount ? null : totalMarket - totalCost
+    const totalPct = totalProfit == null || totalCost <= 0 ? null : (totalProfit / totalCost) * 100
+    const pColor = getChangeColor(totalProfit), dColor = getChangeColor(noChangeCount ? null : totalDaily)
+    const totalDailyPct = totalMarket - totalDaily > 0 ? (totalDaily / (totalMarket - totalDaily)) * 100 : 0
+    // 缺少涨跌或成本数据时，相关汇总显示 --，避免展示失真的盈亏值
     const dailyValue = noChangeCount ? '--' : `${totalDaily>=0?'+':''}¥${totalDaily.toFixed(2)}`
     const dailyPctValue = noChangeCount ? '--' : `${totalDailyPct>=0?'+':''}${totalDailyPct.toFixed(2)}%`
+    const profitText = totalProfit == null ? '--' : `${totalProfit>=0?'+':''}¥${totalProfit.toFixed(2)}`
+    const profitPctText = totalPct == null ? '--' : `${totalPct>=0?'+':''}${totalPct.toFixed(2)}%`
 
     const summ = createEl('div',{class:'gm-pf-summary'})
-    summ.innerHTML = `<div class="gm-pf-summary-title">持仓汇总<span class="gm-pf-summary-warn">${warnText}</span></div><div class="gm-pf-summary-grid"><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">市值</div><div class="gm-pf-cell-val">¥${totalMarket.toFixed(2)}</div></div><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">日盈亏</div><div class="gm-pf-cell-val" style="color:${dColor}">${dailyValue}</div></div><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">日收益率</div><div class="gm-pf-cell-val" style="color:${dColor}">${dailyPctValue}</div></div><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">成本</div><div class="gm-pf-cell-val">¥${totalCost.toFixed(2)}</div></div><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">总收益</div><div class="gm-pf-cell-val" style="color:${pColor}">${totalProfit>=0?'+':''}¥${totalProfit.toFixed(2)}</div></div><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">总收益率</div><div class="gm-pf-cell-val" style="color:${pColor}">${totalPct>=0?'+':''}${totalPct.toFixed(2)}%</div></div></div>`
+    summ.innerHTML = `<div class="gm-pf-summary-title">持仓汇总<span class="gm-pf-summary-warn">${warnText}</span></div><div class="gm-pf-summary-grid"><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">市值</div><div class="gm-pf-cell-val">¥${totalMarket.toFixed(2)}</div></div><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">日盈亏</div><div class="gm-pf-cell-val" style="color:${dColor}">${dailyValue}</div></div><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">日收益率</div><div class="gm-pf-cell-val" style="color:${dColor}">${dailyPctValue}</div></div><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">成本</div><div class="gm-pf-cell-val">¥${totalCost.toFixed(2)}</div></div><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">总收益</div><div class="gm-pf-cell-val" style="color:${pColor}">${profitText}</div></div><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">总收益率</div><div class="gm-pf-cell-val" style="color:${pColor}">${profitPctText}</div></div></div>`
     rows.appendChild(summ)
 
-    held.forEach(b => {
-      const pf=calcPortfolio(b.key), data=pf.available?STATE.prices[b.key]:null, up=pf.hasChange&&data.change>=0
-      const color=getChangeColor(pf.hasChange ? pf.change : null)
-      const card=createEl('div',{class:'gm-pf-card'})
-      const hdr=createEl('div',{class:'gm-pf-card-header'})
-      hdr.innerHTML=`<span class="gm-pf-card-name">${logoHTML(b)} ${b.name}</span><span class="gm-pf-card-hold">${pf.grams.toFixed(2)}g</span>`
+    held.forEach((b, i) => {
+      const pf = pfList[i], data = pf.available ? STATE.prices[b.key] : null, up = pf.hasChange && data.change >= 0
+      const color = getChangeColor(pf.hasChange ? pf.change : null)
+      const card = createEl('div',{class:'gm-pf-card'})
+      const hdr = createEl('div',{class:'gm-pf-card-header'})
+      hdr.innerHTML = `<span class="gm-pf-card-name">${logoHTML(b)} ${b.name}</span><span class="gm-pf-card-hold">${pf.grams.toFixed(2)}g</span>`
       card.appendChild(hdr)
-      if(!pf.available){
+      if (!pf.available) {
         card.appendChild(createEl('div',{class:'gm-pf-unavailable'},[pf.unavailableReason]))
         rows.appendChild(card); return
       }
-      const profitColor=getChangeColor(pf.profit), dailyColor=getChangeColor(pf.hasChange ? pf.dailyProfit : null)
-      const grid=createEl('div',{class:'gm-pf-card-grid3'})
-      const arrow=pf.hasChange?(up?'▲':'▼'):''
-      const dailyPfText=pf.hasChange?`${pf.dailyProfit>=0?'+':''}¥${pf.dailyProfit.toFixed(2)}`:'--'
-      grid.innerHTML=`<div class="gm-pf-cell"><div class="gm-pf-cell-lbl">当前价</div><div class="gm-pf-cell-val" style="color:${color}">${arrow} ¥${pf.current.toFixed(2)}</div></div><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">市值</div><div class="gm-pf-cell-val">¥${pf.marketValue.toFixed(2)}</div></div><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">日盈亏</div><div class="gm-pf-cell-val" style="color:${dailyColor}">${dailyPfText}</div></div><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">成本价</div><div class="gm-pf-cell-val">${pf.costPrice>0?'¥'+pf.costPrice.toFixed(2):'--'}</div></div><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">成本</div><div class="gm-pf-cell-val">¥${pf.totalCost.toFixed(2)}</div></div><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">总盈亏</div><div class="gm-pf-cell-val" style="color:${profitColor}">${pf.profit>=0?'+':''}¥${pf.profit.toFixed(2)}</div></div>`
+      const profitColor = getChangeColor(pf.hasCost ? pf.profit : null)
+      const cardProfitText = pf.hasCost ? `${pf.profit>=0?'+':''}¥${pf.profit.toFixed(2)}` : '--'
+      const dailyColor = getChangeColor(pf.hasChange ? pf.dailyProfit : null)
+      const grid = createEl('div',{class:'gm-pf-card-grid3'})
+      const arrow = pf.hasChange ? (up ? '▲' : '▼') : ''
+      const dailyPfText = pf.hasChange ? `${pf.dailyProfit>=0?'+':''}¥${pf.dailyProfit.toFixed(2)}` : '--'
+      grid.innerHTML = `<div class="gm-pf-cell"><div class="gm-pf-cell-lbl">当前价</div><div class="gm-pf-cell-val" style="color:${color}">${arrow} ¥${pf.current.toFixed(2)}</div></div><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">市值</div><div class="gm-pf-cell-val">¥${pf.marketValue.toFixed(2)}</div></div><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">日盈亏</div><div class="gm-pf-cell-val" style="color:${dailyColor}">${dailyPfText}</div></div><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">成本价</div><div class="gm-pf-cell-val">${pf.costPrice>0?'¥'+pf.costPrice.toFixed(2):'--'}</div></div><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">成本</div><div class="gm-pf-cell-val">¥${pf.totalCost.toFixed(2)}</div></div><div class="gm-pf-cell"><div class="gm-pf-cell-lbl">总盈亏</div><div class="gm-pf-cell-val" style="color:${profitColor}">${cardProfitText}</div></div>`
       card.appendChild(grid); rows.appendChild(card)
     })
     return rows
@@ -999,6 +1028,8 @@
       checkPriceAlerts,
       clampNumber,
       finiteOrNull,
+      isValidPrice,
+      fetchBasePrice,
       isToggleShortcut,
       clampToViewport,
       getChangeColor,
