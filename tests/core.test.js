@@ -6,9 +6,16 @@ const assert = require('node:assert/strict')
 globalThis.GM_getValue = (_key, defaultValue) => defaultValue
 globalThis.GM_setValue = () => {}
 
+const notifications = []
+globalThis.GM_notification = (options) => notifications.push(options)
+
 const {
+  CONFIG,
   STATE,
   calcPortfolio,
+  checkPriceAlerts,
+  clampNumber,
+  finiteOrNull,
   isToggleShortcut,
   clampToViewport,
   getChangeColor,
@@ -97,4 +104,59 @@ test('持仓计算区分无涨跌数据与有涨跌数据', () => {
   assert.equal(withChange.hasChange, true)
   assert.equal(withChange.dailyProfit, 50)
   assert.equal(withChange.profit, 1000)
+
+  delete STATE.prices.ms.change_pct
+  assert.equal(calcPortfolio('ms').changePct, null)
+})
+
+test('缺失数值不会当作 0，配置值会被钳制到合法范围', () => {
+  assert.equal(finiteOrNull(null), null)
+  assert.equal(finiteOrNull(''), null)
+  assert.equal(finiteOrNull('abc'), null)
+  assert.equal(finiteOrNull('5.2'), 5.2)
+  assert.equal(clampNumber(10, CONFIG.minRefresh, CONFIG.maxRefresh, CONFIG.minRefresh), CONFIG.minRefresh)
+  assert.equal(clampNumber(999, CONFIG.minRefresh, CONFIG.maxRefresh, CONFIG.minRefresh), CONFIG.maxRefresh)
+  assert.equal(clampNumber('abc', CONFIG.minCycleSeconds, CONFIG.maxCycleSeconds, CONFIG.defaultCycleSeconds), CONFIG.defaultCycleSeconds)
+})
+
+test('提醒只在未达标到达标时触发，缓存数据不触发', () => {
+  notifications.length = 0
+  STATE.alerts = [{ bankKey: 'ms', type: 'up', price: 800, enabled: true, lastTriggered: 0 }]
+  STATE.prices = { ms: { price: 810, change: 1, cached: false } }
+
+  checkPriceAlerts()
+  assert.equal(notifications.length, 1)
+  assert.equal(STATE.alerts[0].lastState, true)
+
+  checkPriceAlerts()
+  assert.equal(notifications.length, 1)
+
+  notifications.length = 0
+  STATE.alerts = [{ bankKey: 'ms', type: 'up', price: 800, enabled: true, lastState: false, lastTriggered: 0 }]
+  STATE.prices.ms = { price: 810, change: 1, cached: true }
+  checkPriceAlerts()
+  assert.equal(notifications.length, 0)
+  assert.equal(STATE.alerts[0].lastState, false)
+})
+
+test('价格回落后再次达标可重新提醒', () => {
+  notifications.length = 0
+  STATE.alerts = [{
+    bankKey: 'ms',
+    type: 'up',
+    price: 800,
+    enabled: true,
+    lastState: false,
+    lastTriggered: Date.now() - CONFIG.alertCooldown - 1000,
+  }]
+  STATE.prices = { ms: { price: 790, change: -1, cached: false } }
+
+  checkPriceAlerts()
+  assert.equal(notifications.length, 0)
+  assert.equal(STATE.alerts[0].lastState, false)
+
+  STATE.prices.ms.price = 810
+  checkPriceAlerts()
+  assert.equal(notifications.length, 1)
+  assert.equal(STATE.alerts[0].lastState, true)
 })

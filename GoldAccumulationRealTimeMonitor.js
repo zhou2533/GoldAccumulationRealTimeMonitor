@@ -25,6 +25,10 @@
      Config & State
   ============================================================ */
   const MS_PER_MINUTE = 60000
+  function clampNumber(value, min, max, fallback) {
+    const n = Number(value)
+    return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback
+  }
 
   const CONFIG = {
     apiBase: 'https://jin.20021002.xyz/api.php',
@@ -65,8 +69,8 @@
 
   const STATE = {
     prices: {},
-    refreshInterval: Math.max(CONFIG.minRefresh, GM_getValue('refreshInterval', CONFIG.defaultRefresh)),
-    cycleSeconds: GM_getValue('cycleSeconds', CONFIG.defaultCycleSeconds),
+    refreshInterval: loadRefreshInterval(),
+    cycleSeconds: loadCycleSeconds(),
     hidden: GM_getValue('hidden', false),
     theme: GM_getValue('theme', 'dark'),
     holdings: loadHoldings(),
@@ -83,6 +87,14 @@
     fetching: false,
   }
 
+  function loadRefreshInterval() {
+    const saved = GM_getValue('refreshInterval', CONFIG.defaultRefresh)
+    return clampNumber(saved, CONFIG.minRefresh, CONFIG.maxRefresh, CONFIG.defaultRefresh)
+  }
+  function loadCycleSeconds() {
+    const saved = GM_getValue('cycleSeconds', CONFIG.defaultCycleSeconds)
+    return clampNumber(saved, CONFIG.minCycleSeconds, CONFIG.maxCycleSeconds, CONFIG.defaultCycleSeconds)
+  }
   function loadAlerts() {
     try { return GM_getValue('alerts', []) } catch { return [] }
   }
@@ -118,7 +130,7 @@
     const dailyProfit = hasChange ? change * grams : null
     const failed = STATE.failedItems.find(f => f.key === bankKey)
     const unavailableReason = available ? '' : (failed ? (failed.unsupported ? '接口暂不支持该银行，暂无法获取价格' : (failed.msg || '数据获取失败')) : '暂无价格数据')
-    return { available, hasChange, unavailableReason, current, change, changePct: hasChange ? (price.change_pct || 0) : null, grams, costPrice, marketValue, totalCost, profit, profitPct, dailyProfit }
+    return { available, hasChange, unavailableReason, current, change, changePct: hasChange && Number.isFinite(price.change_pct) ? price.change_pct : null, grams, costPrice, marketValue, totalCost, profit, profitPct, dailyProfit }
   }
 
   /* ============================================================
@@ -230,9 +242,10 @@
           try {
             const d=JSON.parse(r.responseText), x=d.resultData?.data
             if(!x || !Number.isFinite(x.lastPrice) || x.lastPrice<=0) throw new Error('京东接口无有效价格')
+            const raisePct = finiteOrNull(x.raisePercent)
             resolve({ source:'JD', name:x.name||code, symbol:code, currency:'¥', price:x.lastPrice,
-              change:Number.isFinite(x.raise)?x.raise:0,
-              change_pct:Number.isFinite(x.raisePercent)?Math.round(x.raisePercent*10000)/100:0,
+              change:finiteOrNull(x.raise),
+              change_pct:raisePct==null?null:Math.round(raisePct*10000)/100,
               prev_close:Number.isFinite(x.preClose)?x.preClose:0, update_time:x.tradeDateTime||x.updateTime||'--', cached:false })
           } catch(e){reject(e)}
         }, onerror: reject
@@ -286,25 +299,29 @@
     if (STATE.fetching) return
     STATE.fetching = true
     const allItems = [...CONFIG.banks, ...CONFIG.ticker]
-    const failed = []
     try {
-    for (const item of allItems) {
-      const k = item.key
-      try {
-        const data = await fetchPrice(item)
-        if (!data || !Number.isFinite(data.price)) throw new Error('价格数据无效')
-        data.cached = false
-        STATE.prices[k] = data
-      } catch (e) {
-        const msg = (e && e.message) || '请求失败'
-        failed.push({ key: k, name: item.name || k, msg, unsupported: /Unknown bank type/i.test(msg) })
-        if (STATE.prices[k]) STATE.prices[k] = { ...STATE.prices[k], cached: true }
-      }
-    }
+      const results = await Promise.all(allItems.map(async item => {
+        try {
+          const data = await fetchPrice(item)
+          if (!data || !Number.isFinite(data.price)) throw new Error('价格数据无效')
+          return { item, data: { ...data, cached: false } }
+        } catch (e) {
+          return { item, msg: (e && e.message) || '请求失败' }
+        }
+      }))
+      const failed = []
+      results.forEach(({ item, data, msg }) => {
+        const k = item.key
+        if (data) STATE.prices[k] = data
+        else {
+          failed.push({ key: k, name: item.name || k, msg, unsupported: /Unknown bank type/i.test(msg) })
+          if (STATE.prices[k]) STATE.prices[k] = { ...STATE.prices[k], cached: true }
+        }
+      })
+      STATE.failedItems = failed
     } finally {
       STATE.fetching = false
     }
-    STATE.failedItems = failed
     STATE.loading = false
     checkPriceAlerts()
     render()
@@ -357,6 +374,11 @@
   function fmtPrice(v, currency) { return v==null?'--': currency==='$'?`$${v.toFixed(2)}`:`¥${v.toFixed(2)}` }
   function shortName(name) { return name.slice(0, 2) }
   function logoHTML(b) { return b.logo ? `<img class="gm-bank-logo" src="${b.logo}" alt="" onerror="this.style.display='none'">` : (b.icon||'') }
+  function finiteOrNull(v) {
+    if (v == null || v === '') return null
+    const n = Number(v)
+    return Number.isFinite(n) ? n : null
+  }
   function isToggleShortcut(e) {
     return !!(e && e.altKey && !e.ctrlKey && !e.metaKey && e.key && e.key.toLowerCase() === 'g')
   }
@@ -605,6 +627,7 @@
      Settings Panel with Alert Config
   ============================================================ */
   function showSettings() {
+    if (document.querySelector('.gm-overlay')) return
     const overlay = createEl('div', { class: 'gm-overlay', style: { display: 'flex' } })
     const abortCtl = new AbortController()
     const closeSettings = () => { abortCtl.abort(); overlay.remove() }
@@ -774,9 +797,9 @@
     const btnWrap = createEl('div', { class: 'gm-input-group' })
     const holdSaveBtn = createEl('span', { class: 'gm-btn gm-btn-primary' }, ['保存持仓与设置'])
     holdSaveBtn.addEventListener('click', () => {
-      let rv = parseInt(input.value, 10); if (isNaN(rv) || rv < CONFIG.minRefresh) rv = CONFIG.minRefresh; if (rv > CONFIG.maxRefresh) rv = CONFIG.maxRefresh
+      const rv = clampNumber(input.value, CONFIG.minRefresh, CONFIG.maxRefresh, CONFIG.minRefresh)
       input.value = rv; if (rv !== STATE.refreshInterval) { STATE.refreshInterval = rv; GM_setValue('refreshInterval', rv); restartTimer() }
-      let cv = parseInt(cycleInput.value, 10); if (isNaN(cv) || cv < CONFIG.minCycleSeconds) cv = CONFIG.minCycleSeconds; if (cv > CONFIG.maxCycleSeconds) cv = CONFIG.maxCycleSeconds
+      const cv = clampNumber(cycleInput.value, CONFIG.minCycleSeconds, CONFIG.maxCycleSeconds, CONFIG.minCycleSeconds)
       cycleInput.value = cv; if (cv !== STATE.cycleSeconds) { STATE.cycleSeconds = cv; GM_setValue('cycleSeconds', cv); if (STATE.hidden) { stopToggleCycle(); startToggleCycle() } }
       holdingRows.forEach(({ key, gInp, cInp }) => {
         const g = parseFloat(gInp.value) || 0, c = parseFloat(cInp.value) || 0
@@ -973,6 +996,9 @@
       CONFIG,
       STATE,
       calcPortfolio,
+      checkPriceAlerts,
+      clampNumber,
+      finiteOrNull,
       isToggleShortcut,
       clampToViewport,
       getChangeColor,
